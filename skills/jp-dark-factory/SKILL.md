@@ -6,7 +6,7 @@ description: Use when driving an entire Linear epic or multi-ticket task to merg
 # Dark Factory
 
 ## Execution backend
-Use the bounded host and its real dispatch, nesting and review tools as specified in the shared workflow policy. The coordinator owns the frozen queue and assignment state; the ledger below is only a reporting view. Its documented capability blockers take precedence over any later pane or fan-out instruction. Herdr and Tern are optional presentation backends, not substitutes for coordinator receipts.
+Workers run in the harness the principal runs in (Claude Code, OMP, Codex or another); see the shared workflow policy's Worker harness. Use the bounded host and its real dispatch, nesting and review tools where they work in that harness. Otherwise the principal keeps the coordinator state in a ledger file, as the policy says, and proceeds. The coordinator or that ledger owns the frozen queue and assignment state; the table below is only a reporting view. Pane backends (Herdr, Tern, Rex, tmux) are optional presentation backends, not substitutes for receipts.
 
 Startup is optional and independent of the pane backend. Use an already selected Startup only
 when the user wants it; never create, select, install, boot, or hire a Startup to run the
@@ -77,7 +77,7 @@ The only required input is the Linear task ID. Everything else has a default; co
 | `AUTH_TOKEN` | (empty) | Optional session cookie / bearer token for QA, supplied once and propagated via an approved environment channel. Needed for authenticated preview or deployed proof. If absent or expired, one question bubbles up; record only its disposition, never the value. |
 | `WORKTREE_MODE` | `local` | `local` (git worktree under `<home>/worktrees/<repo>/<branch>` per the `jp-pipeline` Step 1b contract, where `<home>` is `$JP_SKILLS_HOME` else `$XDG_CONFIG_HOME/jp-skills` else `~/.config/jp-skills`) or `vm` (Conductor `{worktree_id: vm_ip}`). Pipelines create their own trees there; the orchestrator checkout stays bookkeeping-only. |
 | `STACK_MODE` | `auto` | `auto` (stack along DAG edges with `--base` chains, fall back to flat with reason) / `stacked` (fail loudly instead of falling back) / `flat` (current behavior: every PR targets `TARGET_BRANCH`). |
-| `BACKEND` | `auto` | `auto` selects compatible Herdr inside Herdr, otherwise reachable Tern, otherwise `in-process`; `herdr`, `tern`, or `in-process` selects explicitly. If a selected backend cannot safely launch a worker, use in-process and record why. |
+| `BACKEND` | `auto` | `auto` selects the terminal multiplexer the operator is running (Herdr, Rex, Tern or tmux), otherwise `in-process`; `herdr`, `rex`, `tern`, `tmux` or `in-process` selects explicitly. If a selected backend cannot safely launch a worker, use in-process and record why. |
 | `STARTUP_MODE` | `auto` | `auto` may use an already selected Startup, otherwise runs standalone; `off` runs independently even if one exists. Never boot or select a Startup for this factory. |
 
 The factory selects its per-change review cap before dispatch, at most three and subject to any stricter inherited cap. Each pipeline owns its ticket's QA; newly discovered follow-ups are recorded for a separate run.
@@ -108,13 +108,13 @@ digraph dark_factory {
 ## Step 0 - Precondition and epic branch (blocking)
 
 1. **Resolve `jp-pipeline`.** Check the installed registry and configured skills checkout. Repair a missing link when authorized; continue independent intake and planning while recovering access. Preserve coordinator state and required review and verification gates.
-2. **Discover the execution backend.** Resolve `BACKEND` before dispatch. In `auto`, prefer
-   Herdr only when `HERDR_ENV=1` and its server/API preflight succeeds; otherwise use Tern
-   when `tern` is installed and its session is reachable, else use in-process. Explicit
-   `herdr` or `tern` attempts that backend and falls back in-process if unavailable, recording
-   the reason. No install recommendation or terminal is required. Do not control Herdr from
-   outside Herdr. Read `references/herdr-panes.md` for Herdr or
-   `references/tern-panes.md` for Tern before any pane operation. Discover only; allocate
+2. **Discover the execution backend.** Resolve `BACKEND` before dispatch. In `auto`, use the
+   multiplexer the principal is already inside and can reach (Herdr with `HERDR_ENV=1` and a
+   passing server preflight, Rex, Tern or tmux), else in-process. An explicit backend is tried
+   first and falls back in-process if unavailable, recording the reason. No install
+   recommendation or terminal is required. Do not control a multiplexer from outside it. Read
+   `references/herdr-panes.md` for Herdr or `references/tern-panes.md` for Tern before any pane
+   operation; the policy's Pane backends section covers Rex and tmux. Discover only; allocate
    after the parameter gate. Record the selected backend and its run-owned identifiers.
    Resolve `STARTUP_MODE` separately: use an existing Startup only when selected and not opted
    out; otherwise run directly. A missing Startup never blocks the pipeline. For `off`, verify
@@ -145,14 +145,14 @@ Before dispatch, resolve the parameters from the request and defaults. Ask only 
 5. **Linear team** - the team under which sub-orchestrators file `follow-up` / `qa-found`
    tickets (resolve via `list_issue_labels`/team metadata if not obvious from the task).
 6. **`STACK_MODE`** - `auto` (stack along DAG edges, flat fallback) vs `stacked` (no fallback — stacking failure stops and escalates) vs `flat` (every PR targets `TARGET_BRANCH`, pre-patch behavior). Default `auto`.
-7. **`BACKEND`** - `auto`, `herdr`, `tern`, or `in-process` as defined above. Resolve once;
+7. **`BACKEND`** - `auto`, `herdr`, `rex`, `tern`, `tmux` or `in-process` as defined above. Resolve once;
    terminal failure falls back in-process without duplicating an active worker.
-8. **`WORKER_AGENT`** - for Herdr, `same` or a supported installed agent kind; for Tern,
-   `omp` (the supported launch recipe in `references/tern-panes.md`). Require the executable
-   on `PATH`; otherwise use in-process. In-process uses the host's subagent mechanism.
+8. **`WORKER_AGENT`** - `same` (default): the principal's own harness CLI with its model and
+   permission mode. Another installed agent kind only when the operator names one. Require the
+   executable on `PATH`; otherwise use in-process. In-process uses the host's subagent mechanism.
 9. **`PANE_LAYOUT` / `PANE_FOCUS`** - Herdr supports the layouts and focus options in
-   `references/herdr-panes.md`. Tern uses a tab per worker in the selected session; it does
-   not promise background focus. If that would disturb the user, choose in-process.
+   `references/herdr-panes.md`. Other backends use a window per worker; Tern does not
+   promise background focus. If that would disturb the user, choose in-process.
 10. **`WORKER_TIMEOUT`** - milliseconds before inspecting a stalled worker; default `7200000`.
 
 Decide backend and Startup mode once at this gate; never re-ask per ticket. The user may set
@@ -261,14 +261,14 @@ Request correction from the same owner for any nonconforming outcome. You read *
 
 ### 5.1 INTAKE + PLAN
 
-1. **Fetch children** with the selected tracker connection. Freeze the selected ticket IDs as this run's fixed queue with `bounded_begin` before dispatch; in OMP omit dependencies for Planner registration. Record exclusions in the reporting view. If the task has **no children**, use the parent as the sole item and retain the same graph and review gates.
-2. **Dispatch one Planner agent** through the selected host as specified in the shared policy: OMP uses bounded `task` with `planner: true`; Claude uses `bounded_plan` and one foreground `Agent` with its marker. Planning is extraction and topological sorting, not synthesis; a missed soft dep degrades to a rebase conflict the factory already recovers from. The Planner deep-reads each child, including its body, work branch and relations, and the relevant code, and returns:
+1. **Fetch children** with the selected tracker connection. Freeze the selected ticket IDs as this run's fixed queue before dispatch (`bounded_begin` where the bounded host works, else the principal's ledger); in OMP omit dependencies for Planner registration. Record exclusions in the reporting view. If the task has **no children**, use the parent as the sole item and retain the same graph and review gates.
+2. **Dispatch one Planner agent** through the selected host as specified in the shared policy: OMP uses bounded `task` with `planner: true`; Claude uses `bounded_plan` and one foreground `Agent` with its marker, or a plain `Agent` when the bounded host is not in use. Planning is extraction and topological sorting, not synthesis; a missed soft dep degrades to a rebase conflict the factory already recovers from. The Planner deep-reads each child, including its body, work branch and relations, and the relevant code, and returns:
    - per-ticket acceptance criteria distilled to <=3 bullets,
    - per-ticket `gitBranchName` (the work branch for that ticket),
    - a **dependency DAG** (hard deps from Linear `blocks`/`blockedBy` + soft deps from predicted shared-file contention),
    - a **wave assignment** (topological layers) honoring `MAX_PARALLEL`,
    - a **stack chain** along hard deps (same repo): each blocked ticket's work branch bases on its blocker parent's branch; independent tickets stay flat on `TARGET_BRANCH`. Record per-ticket `stack-mode: stacked|flat (+ reason)` in the ledger.
-   Its correlated terminal result must include `dependencies` and `targets` maps for every frozen ticket, alongside the compact DAG, waves and branch names. The host validates and freezes those maps; wait for `bounded_status` to show `graphFrozen` before ticket dispatch. Collect only its structured planning result, not implementation output.
+   Its correlated terminal result must include `dependencies` and `targets` maps for every frozen ticket, alongside the compact DAG, waves and branch names. The host (or the principal's ledger) freezes those maps; where the bounded host runs, wait for `bounded_status` to show `graphFrozen` before ticket dispatch. Collect only its structured planning result, not implementation output.
    When using Linear GraphQL directly, read the branch from its actual `branchName` field; do
    not copy a connector-normalized `gitBranchName` name into a GraphQL query. Verify the active
    tool schema before issuing metadata queries. Evidence: `syt-9096-run.md` and
@@ -289,8 +289,8 @@ For each wave, in dependency order:
   completion notifications, then resume and refresh capacity. Keep status updates short; an idle
   supervisor must not hold a slot. Evidence: `sidebar/pipeline.md` and
   `runrecords/feasibility.md` in the SYT-9093 run record.
-- Launch up to `MAX_PARALLEL` workers per wave using the selected backend reference:
-  `references/herdr-panes.md` or `references/tern-panes.md`. Record every allocated identity.
+- Launch up to `MAX_PARALLEL` workers per wave using the selected backend and the policy's
+  worker contract (backend notes: `references/herdr-panes.md`, `references/tern-panes.md`). Record every allocated identity.
   Pane cwd is the orchestrator checkout; each pipeline creates its own worktree under
   `<home>/worktrees/<repo>/<branch>` in local mode or uses Conductor in vm mode. Use the
   ticket's `gitBranchName`. In-process uses the same brief and outcome schema.
@@ -309,7 +309,7 @@ For each wave, in dependency order:
   `PR_OPEN` until its outcome shows a real ready PR URL, `checks: PASS` on the exact head,
   `qa: PASS`, and a delivered deck path. Review is pending until all implementation
   is ready for the factory-wide review.
-- Register each genuinely QA-backed ready PR with `bounded_ready` before scheduling dependents. Final completion and cross-queue review remain separate.
+- Register each genuinely QA-backed ready PR with `bounded_ready` (or in the principal's ledger) before scheduling dependents. Final completion and cross-queue review remain separate.
 - `IN_PROGRESS` -> keep the same ledger row `PIPELINE_RUNNING` with its owner and worktree;
   preserve the exact head and pending check/QA/review/artifact states, then wait for or resume that
   owner for the next outcome. Never re-dispatch a second pipeline for the ticket.
@@ -403,7 +403,7 @@ Runs only when every fixed-queue ledger row is `MERGED` and required post-merge 
   about 1.02 GiB while preserving its deck and leaving other worktrees and processes untouched.
 - Verify `git worktree list` against the remaining open or active tickets, not a blanket rule that
   only the orchestrator worktree may remain.
-- Close only the Herdr or Tern panes/tabs/workspaces this run created and recorded. Keep
+- Close only the panes, tabs, windows and workspaces this run created and recorded. Keep
   blocked or failed workers open for inspection. Never close the caller's or another client's
   resources or stop a shared server, daemon, or session.
 - In `vm` mode, return Conductor VMs to the pool.
@@ -421,7 +421,7 @@ Runs only when every fixed-queue ledger row is `MERGED` and required post-merge 
 > Stacking: `target` above names the stack-parent branch when the principal chains this ticket (open the PR with `--base <parent>`), else `{{TARGET_BRANCH}}`. Commit early and often (per slice/wave, per fix batch — small logical commits, message states decision/why); push promptly so stacked children can base on real commits.
 > Backend: {{BACKEND}}. The principal owns any pane or tab; do not create, move, rename, or
 > close terminal resources. Report the resolved backend on the outcome's `backend:` line.
-> In-process workers use the host's subagent channel. Startup mode: {{STARTUP_MODE}}; never
+> Write your final outcome block to {{OUTCOME_FILE}}; the principal reads only that file. In-process workers use the host's subagent channel. Startup mode: {{STARTUP_MODE}}; never
 > create, select, or boot a Startup. Do not recommend installing a terminal.
 > 1. **Run the pipeline, do not freelance.** Invoke `jp-pipeline` with the ticket id and the
 >    overrides above, including `review: deferred to factory-wide review` and the inherited per-change budget. Never
@@ -533,8 +533,8 @@ Epic closure cannot proceed while any ticket lacks its required QA pass or a dec
 - **Context:** if any outcome block exceeds the schema, ask its existing owner to correct it. Protect your context.
 - **Stack driver owns stack traffic, principal owns merges.** The driver retargets, rebases, and re-greens; it never runs `gh pr merge` itself. No second driver per run.
 - **Flat is always a valid fallback.** Stacking failure records a reason and continues flat — never a stall, never a silent unstacked merge of a chained child (retarget first, then merge).
-- **Backend isolation:** Herdr pane commands require `HERDR_ENV=1`; Tern uses only recorded
-  run-owned blocks. Neither is required for in-process work.
+- **Backend isolation:** Herdr pane commands require `HERDR_ENV=1`; every backend uses only recorded
+  run-owned windows. None is required for in-process work.
 - **One live agent per pane.** Avoid focus changes where supported; if Tern's focus behavior is
   unsuitable, use in-process. Never close resources this run did not create or stop shared daemons.
 - **Pane output is not context.** Read only the bounded outcome or outcome file.
@@ -690,7 +690,7 @@ required review and QA evidence.
   writer even though it is not a worktree: two processes editing the same schema file is exactly the
   conflict the one-writer rule exists to prevent. Park any duplicate directory before relaunching a
   repository lane, and key repo locks on the repository, not the worktree path.
-- **Controlling Herdr from outside Herdr.** Use Tern or in-process instead.
+- **Controlling a multiplexer from outside it.** Use the one the principal is in, or in-process.
 - **Letting workers allocate panes.** One pane per worker, principal-owned.
 - **Reading a pane's implementation output.** Outcome block or outcome file only.
 - **Stealing focus.** Use a backend whose focus behavior is acceptable, or use in-process.

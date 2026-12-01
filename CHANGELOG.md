@@ -2,6 +2,11 @@
 
 `VERSION` at the repo root is the version source of truth. The installed copy lives in `<canonical-home>/config.json` (`installed_version`); canonical home is `$JP_SKILLS_HOME`, else `$XDG_CONFIG_HOME/jp-skills`, else `~/.config/jp-skills`.
 
+## [10.1.1] - 2026-12-01
+
+- Workflow policy: the worker harness is the harness the principal runs in (Claude Code, OMP, Codex or another), with one launch command per harness that carries the model and permission mode through. The bounded coordinator is used only where it works in that harness; when its tools are missing or its hook blocks dispatch, the principal keeps a ledger file and proceeds instead of parking the queue.
+- `jp-dark-factory`: pane backends are any terminal multiplexer the operator runs (Herdr, Tern, Rex, tmux) or in-process subagents, under one worker contract (one window per ticket, outcome block written to a file, principal reads only the blocks and relays answers by typing). Tern is documented as OMP-only; Rex gets a short note.
+
 ## [10.1.0] - 2026-11-25
 
 - jpstack: sync upstream pstack to `41e4009`. Add `reframe` (`/reframe`: teaches the expert terms for what you are building, borrows terms from neighboring fields, then rewrites your description with them). The poteto-mode guide and `poteto-help` point to it.
