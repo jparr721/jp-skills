@@ -1,8 +1,9 @@
 # Tern panes for dark-factory
 
-Tern is an optional terminal backend, not an agent supervisor. The principal alone creates,
-prompts, inspects and closes run-owned blocks. The worker still runs `jp-pipeline`; the outcome
-schema and one-pipeline-per-ticket rule are unchanged.
+Tern is an optional terminal backend, not an agent supervisor. It launches `omp` workers only,
+so use it only when the principal runs in OMP; under Claude Code or Codex pick another backend
+or in-process. The principal alone creates, prompts, inspects and closes run-owned blocks. The
+worker still runs `jp-pipeline`; the outcome schema and one-pipeline-per-ticket rule are unchanged.
 
 ## Preflight
 
@@ -21,7 +22,7 @@ schema and one-pipeline-per-ticket rule are unchanged.
 
 ## Launch and collect
 
-The bounded host owns allocation, dispatch identity and the private inherited manifest. Use `bounded_launch` with `backend: "tern"` and the inherited scope; the child uses `bounded_attach`. Tern is not an agent supervisor. Do not independently launch or prompt a worker as a substitute for the coordinator. Follow the shared workflow policy's cross-root receipt requirements; a pane outcome alone is not completion.
+Where the bounded host works, it owns allocation, dispatch identity and the private inherited manifest. Use `bounded_launch` with `backend: "tern"` and the inherited scope; the child uses `bounded_attach`. Do not independently launch or prompt a worker as a substitute for the coordinator. Without the bounded host, the principal launches the worker under the shared policy's worker contract and keeps its own ledger. Follow the shared workflow policy's cross-root receipt requirements; a pane outcome alone is not completion.
 
 Use Tern inspection only to reconcile the recorded launch and read a bounded outcome. Preserve uncertain ownership and never repeat an uncertain launch. Never place tokens in terminal input, commands or outcome files.
 
