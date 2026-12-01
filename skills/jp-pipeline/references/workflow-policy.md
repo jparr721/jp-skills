@@ -63,11 +63,11 @@ A pane backend is any terminal multiplexer the operator already runs (Herdr, Ter
 
 - One window per ticket, owned by the principal, launched with the current harness's CLI (see Worker harness) and the ticket brief as its first prompt.
 - The worker writes its bounded outcome block to a known file path given in the brief.
-- The principal watches those files and reads only the blocks, never the window's output.
+- The principal watches those files and reads only the blocks, never the window's output. A worker may rewrite its block with `IN_PROGRESS` as a heartbeat; the principal wakes on `DONE`, `BLOCKED` or `NEEDS_DECISION` only.
 - The principal relays an answer by typing into the worker's window.
 - A stalled worker is inspected, not duplicated. Close only windows this run created, and keep blocked or failed ones open.
 
-Rex: `rex run --keep-open --label <ticket> -- <worker command>` opens the window, `rex capture -b <label>` reads it only to diagnose a stall, and `rex send -b <label> "<answer>"` types an answer into it.
+Rex: `rex run --keep-open --label <ticket> -- <worker command>` opens the window, `rex capture -b <label>` reads it only to diagnose a stall, and `rex send -b <label> "<answer>"` then `rex send-key -b <label> enter` types an answer into it and submits it.
 
 ## Review budget and inheritance
 
