@@ -11,7 +11,7 @@
     "LICENSE"
   ],
   "exclude": {
-    "skills/make-bot-ui": "Cursor Automations webhook UI; no harness-neutral equivalent",
+    "skills/make-bot-ui": "Cursor Automations webhook UI; replaced by jp-skills jp-html-ui (local page server, events read on the next turn)",
     "skills/correct": "superseded by jp-skills jp-correct",
     "skills/typescript-best-practices": "superseded by jp-skills jp-typescript-best-practices"
   },

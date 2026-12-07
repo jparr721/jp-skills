@@ -63,6 +63,7 @@ Startup procedures:
 | Skill | Use it when | Effect |
 |-------|-------------|--------|
 | [`jp-server-maintenance`](skills/jp-server-maintenance/SKILL.md) | Maintenance on a named remote server — updates, reboots, disk/service/log checks. Resolves the server to a stable on-disk record under the canonical home, asks once for connection instructions when missing. Stores connection facts and operations in a timestamped ledger in a private GitHub repository (default `jp-skills-storage`); reconciles, commits and pushes through the shared post-run hook. | Mutates remote host |
+| [`jp-html-ui`](skills/jp-html-ui/SKILL.md) | The user wants a page, dashboard, mockup or button panel in the browser instead of chat text. The agent writes raw HTML, a local Python server shows the newest screen behind a URL key, and clicks and form posts go to `events.jsonl` for the agent to read on the next turn. Replaces upstream pstack `make-bot-ui`. | Runs a local server, localhost by default |
 
 ### Design & hardening
 

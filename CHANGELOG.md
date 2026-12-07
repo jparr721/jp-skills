@@ -2,6 +2,10 @@
 
 `VERSION` at the repo root is the version source of truth. The installed copy lives in `<canonical-home>/config.json` (`installed_version`); canonical home is `$JP_SKILLS_HOME`, else `$XDG_CONFIG_HOME/jp-skills`, else `~/.config/jp-skills`.
 
+## [10.3.0] - 2026-12-07
+
+- Add `jp-html-ui`: the agent writes raw HTML screens, and a local Python standard-library server (`scripts/serve.py`) shows the newest one behind a URL key. Buttons, forms and `jpui.send()` post JSON events to `events.jsonl`, which the agent reads on the user's next turn. It replaces upstream pstack `make-bot-ui`, which stays excluded because it needs Cursor webhook routines. Listed in the README and `poteto-help`.
+
 ## [10.2.0] - 2026-12-07
 
 - jpstack: sync upstream pstack to `b87eb86`. Add `no-prose` (`/no-prose`: audits agent-facing prose, replaces enforceable rules with code and checks, and prunes the rest by blinded ablation). `statechart` gains a Lean proof pipeline (`scripts/lean/`) that renders proof and lemma charts with a golden test corpus. The poteto-mode eval playbook adds pilot runs, `k >= 2` trials per cell, deterministic grading before the judge, and intention-to-treat reporting. Upstream `/correct` references point to `/jp-correct`, and `.cursor/` paths map to `.claude/` and `.agents/`.
