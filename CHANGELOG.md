@@ -2,6 +2,11 @@
 
 `VERSION` at the repo root is the version source of truth. The installed copy lives in `<canonical-home>/config.json` (`installed_version`); canonical home is `$JP_SKILLS_HOME`, else `$XDG_CONFIG_HOME/jp-skills`, else `~/.config/jp-skills`.
 
+## [10.2.0] - 2026-12-07
+
+- jpstack: sync upstream pstack to `b87eb86`. Add `no-prose` (`/no-prose`: audits agent-facing prose, replaces enforceable rules with code and checks, and prunes the rest by blinded ablation). `statechart` gains a Lean proof pipeline (`scripts/lean/`) that renders proof and lemma charts with a golden test corpus. The poteto-mode eval playbook adds pilot runs, `k >= 2` trials per cell, deterministic grading before the judge, and intention-to-treat reporting. Upstream `/correct` references point to `/jp-correct`, and `.cursor/` paths map to `.claude/` and `.agents/`.
+- jpstack: local guidance for `architect` (framework adoption and shared-code reuse), poteto-mode `bug-fix` and `refactoring` playbooks, and `swarm`.
+
 ## [10.1.0] - 2026-11-25
 
 - jpstack: sync upstream pstack to `41e4009`. Add `reframe` (`/reframe`: teaches the expert terms for what you are building, borrows terms from neighboring fields, then rewrites your description with them). The poteto-mode guide and `poteto-help` point to it.
