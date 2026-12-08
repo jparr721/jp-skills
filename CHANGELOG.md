@@ -2,6 +2,11 @@
 
 `VERSION` at the repo root is the version source of truth. The installed copy lives in `<canonical-home>/config.json` (`installed_version`); canonical home is `$JP_SKILLS_HOME`, else `$XDG_CONFIG_HOME/jp-skills`, else `~/.config/jp-skills`.
 
+## [10.4.0] - 2026-12-08
+
+- Add `jp-ui-best-practices`: loads for UI work on any stack, or on request to review a screen. It covers motivated visuals, plain copy, truthful status and errors, complete states and access. The project's own design language wins on taste. Smell catalog adapted from birep's [LLM UI Smells](https://gist.github.com/birep/bb865b2799d3f86d55fde62d7911afbb).
+- `jp-code-quality-audit`: add an Interface lens that applies `jp-ui-best-practices` when the chosen slice has a UI. The stack scout now recognizes native, terminal and other non-web interfaces, and reports `ui_paths`.
+
 ## [10.3.0] - 2026-12-07
 
 - Add `jp-html-ui`: the agent writes raw HTML screens, and a local Python standard-library server (`scripts/serve.py`) shows the newest one behind a URL key. Buttons, forms and `jpui.send()` post JSON events to `events.jsonl`, which the agent reads on the user's next turn. It replaces upstream pstack `make-bot-ui`, which stays excluded because it needs Cursor webhook routines. Listed in the README and `poteto-help`.

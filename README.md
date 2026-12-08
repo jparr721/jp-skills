@@ -55,7 +55,7 @@ Startup procedures:
 | [`jp-architecture-audit`](skills/jp-architecture-audit/SKILL.md) | A scoped multi-agent audit of one subsystem — coupling, boundaries, data flow, testability, complexity. Outputs prioritized, TDD-ready tasks. | Read-only |
 | [`jp-pr-review-toolkit`](skills/jp-pr-review-toolkit/SKILL.md) | A pull-request or git-diff review ending in a ship verdict — five adversarial angles (spec, breaker, failure, proof, shape) plus Level/Splinter club fight to APPROVE / FIX-THEN-SHIP / BLOCK with proven must-fix. Canonical review for `jp-pipeline`, `jp-dark-factory` and `jp-hotfix`; inherited per-change caps apply. | Read-only unless you ask for fixes |
 | [`jp-code-simplifier`](skills/jp-code-simplifier/SKILL.md) | A finished, reviewed change should be as simple as it can be — one behavior-preserving pass over the diff against the repo's own conventions, each candidate proven equivalent, reverted on red. Final code pass for `jp-pipeline` and `jp-hotfix`. | Edits files in the diff, behavior-preserving |
-| [`jp-code-quality-audit`](skills/jp-code-quality-audit/SKILL.md) | A repeatable intake-driven quality audit — scout detects stack/GUI-ness, you pick UI bugs / code bugs / cleanup / full, six lenses run in parallel. | Read-only |
+| [`jp-code-quality-audit`](skills/jp-code-quality-audit/SKILL.md) | A repeatable intake-driven quality audit — scout detects stack/GUI-ness, you pick UI bugs / code bugs / cleanup / full, six lenses run in parallel, plus an interface lens (`jp-ui-best-practices`) when there is a UI. | Read-only |
 | [`jp-smoke-test`](skills/jp-smoke-test/SKILL.md) | Verifying a live deployment — every page loads, console/network clean, read-only flows work against a base URL. | Read-only against live app, non-mutating |
 
 ### Operations
@@ -77,6 +77,7 @@ Startup procedures:
 | Skill | Use it when | Effect |
 |-------|-------------|--------|
 | [`jp-typescript-best-practices`](skills/jp-typescript-best-practices/SKILL.md) | Reading or editing any `.ts`/`.tsx` file — discriminated unions, branded types, constructive modeling, `unknown`-over-`any`, schema-derived types, exhaustiveness. | Editing guidance, read-only effect |
+| [`jp-ui-best-practices`](skills/jp-ui-best-practices/SKILL.md) | Any UI work on any stack, or a review of one: motivated visuals, plain copy, truthful status, complete states, access. The project's own design language wins on taste. | Editing guidance; read-only when reviewing |
 
 ### jpstack
 

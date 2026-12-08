@@ -1,6 +1,6 @@
 ---
 name: jp-code-quality-audit
-description: Use when you want a repeatable, intake-driven code quality audit of a codebase — UI bugs, code bugs, cleanup/slop, or full audit. Stack scout detects stack and GUI-ness, you pick the focus, six composition-biased lenses run in parallel. Outputs prioritized findings directly. Does not change application logic.
+description: Use when you want a repeatable, intake-driven code quality audit of a codebase — UI bugs, code bugs, cleanup/slop, or full audit. Stack scout detects stack and GUI-ness, you pick the focus, six composition-biased lenses run in parallel, plus an interface lens when there is a UI. Outputs prioritized findings directly. Does not change application logic.
 ---
 
 # Code Quality Audit
@@ -8,9 +8,9 @@ description: Use when you want a repeatable, intake-driven code quality audit of
 
 ## Overview
 
-Dispatch one fast scout, confirm focus with the user, then fan six lenses out in parallel. Focus is weighting, not subset: all six lenses always run; the chosen focus gets Critical weight while the rest drop to Moderate+. Read-only; the user owns all edits.
+Dispatch one fast scout, confirm focus with the user, then fan the lenses out in parallel: six always, plus Lens 7 (Interface) when the scout reports a `gui` other than `none`. Focus is weighting, not subset: every applicable lens runs; the chosen focus gets Critical weight while the rest drop to Moderate+. Read-only; the user owns all edits.
 
-**Non-negotiable constraint:** No fix may change application behavior. Every recommendation targets structure, abstraction, tests, or readability — never logic.
+**Non-negotiable constraint:** No fix may change application behavior. Every recommendation targets structure, abstraction, tests, or readability — never logic. Interface findings may also change what the UI shows, says or announces, how an existing action is reached, and whether unsaved input survives; never business rules, saved data or permissions.
 
 ## When to Use
 
@@ -32,22 +32,24 @@ digraph audit {
   l4 [label="4. Correctness"];
   l5 [label="5. Tests"];
   l6 [label="6. Readability"];
+  l7 [label="7. Interface\n(if gui)"];
   merge [label="Merge -> output" shape=box];
   prio [label="User picks\npriorities" shape=doublecircle];
   scout -> intake;
-  intake -> {l1 l2 l3 l4 l5 l6};
-  l1 -> merge; l2 -> merge; l3 -> merge; l4 -> merge; l5 -> merge; l6 -> merge;
+  intake -> {l1 l2 l3 l4 l5 l6 l7};
+  l1 -> merge; l2 -> merge; l3 -> merge; l4 -> merge; l5 -> merge; l6 -> merge; l7 -> merge;
   merge -> prio;
 }
 ```
 
 ## Step 1 - Stack Scout (fast agent)
 
-Read root manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`), root configs (`next.config.*`, `vite.config.*`, `tsconfig.json`, `tauri.conf.json`), sample extensions under `src/`. Return exactly:
+Read root manifests (`package.json`, `Cargo.toml`, `pyproject.toml`, `go.mod`, `Package.swift`, `*.xcodeproj`, `build.gradle*`, `pubspec.yaml`, `*.csproj`), root configs (`next.config.*`, `vite.config.*`, `tsconfig.json`, `tauri.conf.json`), sample extensions wherever source lives. Report `gui: none` only after finding no screens, game scenes, templates, emails, interactive or formatted command-line output, or user-facing string files. Return exactly:
 
 ```text
-stack: <next.js | elysia | vite-tauri | rust | django | rails | spring | dotnet | unknown>
-gui: <none | react-ssr | react-spa | tauri | other>
+stack: <next.js | elysia | vite-tauri | rust | django | rails | spring | dotnet | swift | kotlin | flutter | other | unknown>
+gui: <none | web | mobile | desktop | terminal | other, plus framework, e.g. web (react-ssr), mobile (swiftui)>
+ui_paths: [<dirs holding screens, components, styles, user-facing strings, design tokens; empty if none>]
 dominant_libs: [<top 3-5 by import count>]
 stack_concerns: [<2-4 architectural bullets, e.g. RSC/client boundary, Elysia plugin scope, Tauri IPC side>]
 mixed: <false | true + slice candidates, e.g. apps/web, apps/api, src-tauri>
@@ -65,11 +67,13 @@ Present the scout result, then ask:
 4. **Scope:** default whole repo (or chosen slice); user may narrow to a dir.
 5. **Emphasize/skip:** optional free-text.
 
-Weighting: chosen focus runs at full weight (may file Criticals); non-focus lenses file Moderate at highest. Full audit: all six at full weight.
+Then keep only the `ui_paths` inside the chosen slice and scope. If none remain, Lens 7 does not run and the Summary says so.
 
-## Step 3 - Six Lenses (parallel)
+Weighting: chosen focus runs at full weight (may file Criticals); non-focus lenses file Moderate at highest. UI bugs focus: Lens 7 plus Lens 4 within `ui_paths`. Full audit: every applicable lens at full weight.
 
-Shared preamble appended to every lens prompt: "Prefer functional units doing one thing well: stateless inner plus stateful wrapper that gathers hooks; hooks as a separate module behind a provider/adapter; route as thin adapter delegating to a service; composition over multi-thing modules. Flag the 10-components-in-one-file shape wherever it appears."
+## Step 3 - Lenses (parallel)
+
+Shared preamble appended to the prompts of lenses 1-6: "Prefer functional units doing one thing well: stateless inner plus stateful wrapper that gathers hooks; hooks as a separate module behind a provider/adapter; route as thin adapter delegating to a service; composition over multi-thing modules. Flag the 10-components-in-one-file shape wherever it appears."
 
 ### Lens 1 - Composition and Single-Purpose
 
@@ -95,6 +99,10 @@ Untested units with branching logic, branch-coverage gaps, error-path gaps (401/
 
 Functions over ~40 lines doing multiple things, unclear names (`data`, `result`, `temp`, `handleClick2`), nesting over 3 levels, magic literals, boolean-arg soup, `any` that could be typed, comments describing WHAT instead of WHY, verbose or stale comments, dead code and orphaned files. Skip style/linter-only nits.
 
+### Lens 7 - Interface (only when `gui` is not `none`)
+
+The lens prompt gives the agent the absolute path of `../jp-ui-best-practices/SKILL.md` (relative to this skill's repo directory) to read in full, `ui_paths`, and the instruction to apply its Reviewing section to what the person sees, reads and operates. The lens is read-only and skips that skill's Framework tail. A UI that tells the person something untrue, hides a failed action, loses their input or fails that skill's non-pointer rule may be Critical; other state and access failures and taste smells are Moderate at highest. Component structure belongs to Lens 1 and repeated styles to Lens 3.
+
 ## Output
 
 Print directly to the conversation. Do not write to a file. Use this structure:
@@ -115,7 +123,7 @@ Print directly to the conversation. Do not write to a file. Use this structure:
 
 ### [CQ-001] <short title>
 - Files: `<path:lines>`, ...
-- Lens: <Composition | Placement | DRY | Correctness | Tests | Readability>
+- Lens: <Composition | Placement | DRY | Correctness | Tests | Readability | Interface>
 - Current: <what exists>
 - Recommended: <shape, no diff>
 - Why: <human benefit>
@@ -129,7 +137,7 @@ Print directly to the conversation. Do not write to a file. Use this structure:
 
 ## Rules for All Lenses
 
-1. **No behavior changes.** Never flag removing a check that changes null/error behavior.
+1. **No behavior changes.** Never flag removing a check that changes null/error behavior. Lens 7 may recommend what the Interface exception above allows, including a missing UI state for an outcome the code already has.
 2. **Be specific.** File paths, line ranges, concrete references. No vague "consider improving".
 3. **Explain WHY.** Every finding states the benefit in human terms.
 4. **Skip trivial.** Style, formatting, sub-3-line duplication.
