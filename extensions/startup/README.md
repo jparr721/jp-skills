@@ -1,6 +1,6 @@
 # Startup companion
 
-Startup uses a detached coordinator for durable state and authenticated native sessions. The manager-led design schedules pipeline and hotfix runs, with a PA on demand. The manager-led path is enabled and covered by repository tests, including a real offline OMP coordinator fixture. Live deployment is not verified. OMP supports Herdr or Tern; Claude Code requires Herdr. See the sections below for current backend and recovery contracts.
+Startup uses a detached coordinator for durable state and authenticated native sessions. The manager-led design schedules pipeline and hotfix runs, with a PA on demand. The manager-led path is enabled and covered by repository tests, including a real offline OMP coordinator fixture. Live deployment is not verified. OMP and Claude Code run in any terminal that is registered with the jp-workers skill. See [Terminal](#terminal) for the terminal contract. The sections below give the recovery contracts.
 
 Earlier releases used persistent crews and PA supervision. The historical [acceptance report](../../docs/startup-v7/acceptance.md), [manager recovery guide](../../docs/startup-v7/manager-recovery.md), [recovery proof](../../docs/startup-v7/recovery-acceptance.json) and [screenshot deck](../../docs/slides/startup-v7-recovery-2026-10-15.html) document that design; they do not establish acceptance of the manager-led implementation. Preserve old sessions and their recovery evidence.
 
@@ -38,43 +38,64 @@ If any row is nonterminal or its status is missing, the importer lists it under 
 
 The coordinator transition engine is shared by Startup's persisted authority and the standalone factory, pipeline and hotfix hosts. A bounded run freezes its items, inherits the stricter per-change review limit, reserves each assignment before dispatch and settles only a correlated native receipt. Uncertain work requires reconciliation, not a duplicate dispatch. Standalone state is process-local and cannot be resumed after its owner exits; Startup state remains in its canonical database.
 
-For OMP, explicitly load `extensions/startup/bounded-entry.ts`; for Claude Code, run `bun extensions/startup/claude-bounded-entry.ts` with the desired Claude arguments. The Claude launcher owns its session, MCP and process-local hook settings; it cannot run with hook-disabling modes. Its bounded MCP tools reserve foreground Agent calls using one-use markers. Both standalone paths work without selecting a Startup or terminal multiplexer. Read the [workflow policy](../../skills/jp-pipeline/references/workflow-policy.md) for launch and nesting instructions.
+For OMP, explicitly load `extensions/startup/bounded-entry.ts`; for Claude Code, run `bun extensions/startup/claude-bounded-entry.ts` with the desired Claude arguments. The Claude launcher owns its session, MCP and process-local hook settings; it cannot run with hook-disabling modes. Its bounded MCP tools reserve foreground Agent calls using one-use markers. Both standalone paths work without selecting a Startup or terminal multiplexer. Only `bounded_launch` needs a registered terminal. It takes `{scopeId, launchKey, cwd, directive}`, finds the terminal with `detect` and opens the child pane next to the pane of the caller. Read the [workflow policy](../../skills/jp-pipeline/references/workflow-policy.md) for launch and nesting instructions.
 
-With an explicitly selected Startup, `startup_workflow_limit` records each item's target and cap before `startup_workflow_start` or `startup_workflow_factory_start` launches a scoped child. The parent remains authoritative for queue, review and landing; a child hands back verified ready PRs, not parent claim settlements. Existing Startup source identities and queues are not replaced. The OMP pane bridge works with Tern or Herdr; the Startup's existing harness and pane compatibility requirements still apply.
+With an explicitly selected Startup, `startup_workflow_limit` records each item's target and cap before `startup_workflow_start` or `startup_workflow_factory_start` launches a scoped child. The parent remains authoritative for queue, review and landing; a child hands back verified ready PRs, not parent claim settlements. Existing Startup source identities and queues are not replaced. The OMP pane bridge works in any registered terminal. The harness requirements of the Startup still apply.
 
 ## Requirements and installation
 
 - Bun 1.3.13 or newer (Unix WebSocket support) and OMP with native root sessions, persistent transcripts, `ctx.abort`, `isIdle()` and `hasPendingMessages()` support.
-- For Herdr: a running server reporting client/endpoint compatibility, the required layout and agent APIs, its managed OMP integration, and an existing pane and socket context. Missing pane/workspace/session variables are resolved with `herdr pane current --current` and `herdr status server --json`; the default server reports a null session. No focused-pane discovery from outside Herdr.
-- For Tern: an existing Tern pane, selected session, window and daemon socket, with the Tern CLI available. Tern supports OMP only; Claude employees and managers require Herdr.
+- Python 3.11 or newer as `python3` on `PATH`, and a terminal that is registered with the [jp-workers](../../skills/jp-workers/SKILL.md) skill. The manager starts in a pane of that terminal. See [Terminal](#terminal).
 - Canonical role/loop sources available locally. Managed OMP launches clear `OMPCODE` and select the Startup's recorded OMP profile (see [Profiles](#profiles)): `OMP_PROFILE` is set to it.
 
-Use stock OMP and Herdr or Tern binaries. Startup does not fork or install either pane runtime. Select the canonical Startup root with `STARTUP_ROOT` (default: `<skills home>/startup/<name>`, where the skills home is `JP_SKILLS_HOME`, else `${XDG_CONFIG_HOME:-~/.config}/jp-skills`). OMP runs on its own configuration, resolved by OMP itself. The default profile uses the same agent directory a regular `omp` does (`~/.omp/agent`, or wherever `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR` and `XDG_DATA_HOME` move it), so its logins, `config.yml`, `mcp.json` and sessions are shared with your normal OMP. A Startup can instead run on a named OMP profile. Startup pins no agent directory and sets none of those variables. Startup authority remains under `STARTUP_ROOT`, separately from native configuration.
+Use stock OMP and a stock terminal. Startup does not fork or install a terminal. Select the canonical Startup root with `STARTUP_ROOT` (default: `<skills home>/startup/<name>`, where the skills home is `JP_SKILLS_HOME`, else `${XDG_CONFIG_HOME:-~/.config}/jp-skills`). OMP runs on its own configuration, resolved by OMP itself. The default profile uses the same agent directory a regular `omp` does (`~/.omp/agent`, or wherever `PI_CODING_AGENT_DIR`, `PI_CONFIG_DIR` and `XDG_DATA_HOME` move it), so its logins, `config.yml`, `mcp.json` and sessions are shared with your normal OMP. A Startup can instead run on a named OMP profile. Startup pins no agent directory and sets none of those variables. Startup authority remains under `STARTUP_ROOT`, separately from native configuration.
 
-Repository development can load the extension directly after root provisioning. In Herdr:
+Repository development can load the extension directly after root provisioning. Run these commands in a pane of a registered terminal:
 
 ```sh
 bun install --cwd extensions/startup --frozen-lockfile
-OMPCODE= omp --extension "$STARTUP_HERDR_OMP_EXTENSION" --extension "$PWD/extensions/startup/startup.ts"
-```
-
-In a Tern pane, load Startup without the Herdr extension:
-
-```sh
 OMPCODE= omp --extension "$PWD/extensions/startup/startup.ts"
 ```
 
 Add `--profile NAME` to run the manager, and so the Startup, on a named OMP profile.
 
-For Herdr, the integration path must be the actual managed file, with `HERDR_INTEGRATION_ID=omp` and a positive numeric `HERDR_INTEGRATION_VERSION` header. The revision identifies the managed file; it is not pinned to v10. `STARTUP_HERDR_OMP_EXTENSION` selects an explicit canonical path. It is required for either manager harness on Herdr, because any role may launch an OMP employee. The Claude hook path is validated separately and is never passed to OMP as an extension. Herdr worker launches load this integration before their generated Startup bootstrap and clear inherited `OMPCODE` so independent roots report their own lifecycle. Tern does not require the Herdr integration.
-
-Tern selection uses the current `TERN_PANE`, `TERN_PANE_SOCKET` (daemon socket), `TERN_WINDOW_KEY` (the empty key is valid), and `TERN_EXE`. `TERN_DAEMON_SOCKET` is also supported when consistent with the pane socket. The saved configuration binds the daemon socket, window, session and manager pane; discovery uses `tern inspect --window KEY --json`. Tern creates panes and starts their commands atomically. The native OMP bridge reports authenticated process, session and lifecycle information; the adapter separately checks the live pane and process ancestry rather than treating a pane title or command line as proof of admission. Allocation can race admission, so pending admission may retry after the reserved location is saved. An uncertain launch must be reconciled before another launch, never blindly retried. Tern CLI process metadata alone does not establish native session or lifecycle identity.
-
-Tern currently does not support finished-crew reuse or the Herdr-specific host associations projection. Tern replacement requires explicit recovery evidence, a saved pane and attested process ID, expired presence deadline, positive confirmation that the block is absent, and an OS `ESRCH` result for the process. Unknown allocations, ambiguous results and daemon errors remain blocked.
-
-To recover a Tern manager in a new OS process, reopen the same saved native transcript in the same pane and use `/startup-retry`. Automatic startup and timer retries do not authorize a PID rebind. Under the runtime launch lock, rebind requires the same saved session, window, block, socket, binary, profile and native transcript/session; the prior manager and coordinator processes must be proven absent, the non-archived owner lease must have expired, and the new manager PID must belong to the saved block. A process-instance nonce fences PID reuse. The runtime writes and fsyncs an owner-private `runtime-rebind.json` journal, atomically updates configuration, and the new host acquires the observed owner epoch/revision with compare-and-swap. The launcher removes the journal only after the host passes its startup health gate, which also accepts degraded-but-admission-ready status. A remaining journal blocks retries: preserve it and explicitly reconcile the uncertain recovery; do not delete it blindly. This is fail-closed process-crash handling, not a guarantee of write ordering or durability across power loss.
-
 `install.ts` links the extension into an OMP profile and is not invoked by host control. Root provisioning and installed runtime changes require their own explicit operation.
+
+## Terminal
+
+Startup names no terminal tool. A terminal is an entry in the registry of the [jp-workers](../../skills/jp-workers/SKILL.md) skill. Startup runs `python3 skills/jp-workers/scripts/workers.py` from this checkout. Each call returns one JSON reply. `src/terminal-runtime.ts` holds this contract.
+
+To add a terminal, ask an agent to register it with the jp-workers skill. The agent writes the entry, runs its self-test and saves it under `<skills home>/workers/`. When the terminal CLI changes, `check NAME` reports the drift and the agent repairs the entry. A new terminal needs no Startup code change and no release.
+
+Startup uses three registry commands:
+
+| Command | Use in Startup |
+| --- | --- |
+| `detect` | Finds the terminal and the pane of the caller. The manager, `startup-claude` and `bounded_launch` run it. Without a match, boot stops with an error. |
+| `spawn` | Starts each employee and each workflow child in a new pane. The launch ID is the key. Environment values go in `--env` flags. |
+| `pane-process` | Reads the child pid of a pane, or proves that the pane is absent. |
+
+The entry must have a `process` verb. Without it, Startup cannot prove which process holds a pane. Admission, supervision and replacement then fail closed. The `status` verb is optional. Startup does not read it, because each employee reports its own lifecycle. Startup puts no secret in the environment values. Launch credentials stay in owner-only manifest files.
+
+Process identity:
+
+- Each employee reports its pid, pane, native session, phase (`working` or `idle`) and pending-message flag on every poll. Admission requires the pid.
+- The coordinator proves that the pid descends from the child process of its pane. It reads the pane child with `pane-process`, walks the parent chain with `/bin/ps` and reads the pane again. It repeats this check on each command and poll.
+- A pane title or command line is never proof of admission.
+- When the state changes, the lifecycle sequence advances by exactly one. The coordinator refuses a skipped or reversed sequence.
+
+Launch and supervision:
+
+- Each delegation reserves a new crew with a new pane for each member. Members after the first open next to the pane of the first member. An idle crew is never reused.
+- Allocation can race admission. An employee that connects before its pane is saved gets a pending result and retries.
+- An uncertain spawn stays uncertain. Reconcile it before another launch. Never retry it blindly.
+- On each tick, the coordinator reads the manager pane with `pane-process` and checks the pid of each connected employee. A failed registry or process-table lookup is not proof of anything. It sends a `terminal-unavailable` alert to the manager and sets health to degraded. While lookups fail, employee polls and commands fail without revoking a connection, and delegation starts no pane. Health returns to ready on the first tick after lookups succeed. A connection that misses its connection deadline during a long outage expires by the normal deadline rule. Only a proven result revokes a connection: the pane is absent, or the pid is not in the pane.
+
+Replacement with `startup_replace` needs explicit recovery evidence and an expired connection deadline. A launch that spawned also needs the saved pane ID and an `absent` reply from `pane-process`. For an attested pid, it also needs an OS `ESRCH` result. Unknown allocations, ambiguous results and registry errors stay blocked.
+
+`runtime-config.json` saves the registry name of the terminal, the manager pane ID, the manager pid and a process-instance nonce. Resume requires the same terminal and pane. Startup refuses a root that an older runtime saved: "This Startup root was saved by an older runtime. Boot a new Startup root."
+
+To recover a manager in a new OS process, reopen the same saved native transcript in the same pane. Then run `/startup-retry` in OMP or Claude Code. Automatic startup and timer retries do not authorize a pid rebind. The rebind runs under the runtime launch lock. It requires the same saved terminal, pane, profile, native transcript and native session. The prior manager and coordinator processes must be proven absent. The owner lease must have expired, and the root must not be archived. The new manager pid must descend from the child process of the saved pane. A process-instance nonce fences pid reuse. The runtime writes and fsyncs an owner-private `runtime-rebind.json` journal and then updates the configuration atomically. The new host takes the observed owner epoch and revision with compare-and-swap. The launcher removes the journal only after the host passes its startup health gate. That gate also accepts a degraded status that is ready for admission. A remaining journal blocks retries. Preserve it and reconcile the uncertain recovery explicitly. Do not delete it blindly. This is fail-closed handling of a process crash. It does not guarantee write order or durability across power loss.
 
 ## Profiles
 
@@ -89,7 +110,7 @@ bun extensions/startup/install.ts uninstall [PROFILE]
 
 With no profile on a terminal, `install` asks for an OMP profile name (existing or new); Enter selects the default profile. It links with `omp plugin link` and `OMP_PROFILE` set to the profile, whether or not a named profile exists yet. The default profile's plugin directory is `~/.omp/plugins` (or `$XDG_DATA_HOME/omp/plugins` once that directory exists), so the extension is installed for your regular OMP. With no terminal and no profile, `install` uses the default profile, so a script or agent that means another profile must pass `PROFILE` (or `default`) explicitly. The ownership receipt records the profile as its name or `default`.
 
-`config.ts` reads saved Startups under `<skills home>/startup`. A Startup saved in the old format (`binding.json` without `scope`, or a `runtime-config.json` that still carries the old `home` key instead of `skillsHome`/`startupRoot`) is skipped by `list` and refused by `get`:
+`config.ts` reads saved Startups under `<skills home>/startup`. A Startup saved in the old format (`binding.json` without `scope`, or a `runtime-config.json` that still carries the old `home` key instead of `skillsHome`/`startupRoot`) is skipped by `list` and refused by `get`. A root that an older runtime saved without a `terminal` field gets the same treatment:
 
 ```sh
 bun extensions/startup/config.ts list                           # saved Startups, harness and profile
@@ -114,16 +135,16 @@ Boot refuses to start when the profile cannot resolve a bound role (`ctx.models.
 
 ## Claude Code
 
-Requirements: Claude Code 2.1.302 or newer, Bun, Herdr's managed Claude integration (`$STARTUP_ROOT/hooks/herdr-agent-state.sh` with `# HERDR_INTEGRATION_ID=claude` and a numeric `# HERDR_INTEGRATION_VERSION`, registered as a SessionStart hook in `$STARTUP_ROOT/settings.json`), and root-scoped skills resolving into this checkout. Set `CLAUDE_CONFIG_DIR` to the selected Startup root.
+Requirements: Claude Code 2.1.302 or newer, Bun, Python 3.11 or newer, a [registered terminal](#terminal), and root-scoped skills that resolve into this checkout. Set `CLAUDE_CONFIG_DIR` to the selected Startup root.
 
 ```sh
 bun install --cwd extensions/startup --frozen-lockfile
 bun extensions/startup/install.ts install-claude
 ```
 
-`install-claude` checks those requirements and writes `~/.local/bin/startup-claude` plus an ownership receipt. `uninstall-claude` removes both only when their bytes still match the receipt. The OMP `install|uninstall [PROFILE]` paths are unchanged.
+`install-claude` checks the Claude Code version, Bun and the root-scoped skills. It does not check the terminal. It writes `~/.local/bin/startup-claude` plus an ownership receipt. `uninstall-claude` removes both only when their bytes still match the receipt. The OMP `install|uninstall [PROFILE]` paths are unchanged.
 
-Boot: open a Herdr pane in the bound root, run `startup-claude`, then type `/startup new NAME` (or `select NAME`, `status`, `-- WORK`). The bound root must be trusted in Claude Code (it or an ancestor has `hasTrustDialogAccepted`), and `STARTUP_EXECUTION_LIMIT` is required because Claude Code exposes no native helper concurrency. Startup runtime guidance stays under the selected root. Resuming a saved manager with a different harness is refused; new employee launches use each role's saved harness.
+Boot: open a pane of a registered terminal in the bound root and run `startup-claude`. Then type `/startup new NAME` (or `select NAME`, `status`, `-- WORK`). The bound root must be trusted in Claude Code (it or an ancestor has `hasTrustDialogAccepted`), and `STARTUP_EXECUTION_LIMIT` is required because Claude Code exposes no native helper concurrency. Startup runtime guidance stays under the selected root. Resuming a saved manager with a different harness is refused; new employee launches use each role's saved harness.
 
 `startup-claude` resumes the saved manager session or starts a new one:
 
@@ -134,18 +155,18 @@ claude --session-id UUID | --resume MANAGER_SESSION \
   --mcp-config <startupRoot>/startup/claude/mcp.json -n startup-manager
 ```
 
-Employees start with `herdr agent start NAME --kind claude --pane PANE -- --session-id LAUNCH_ID --append-system-prompt-file <state>/launches/LAUNCH_ID.prompt.md --settings <startupRoot>/startup/claude/settings.json --mcp-config <startupRoot>/startup/claude/mcp.json -n NAME`. They keep the user's default Claude setting sources and permission mode.
+The coordinator starts each employee with a registry `spawn` of `claude --session-id LAUNCH_ID --append-system-prompt-file <state>/launches/LAUNCH_ID.prompt.md --settings <startupRoot>/startup/claude/settings.json --mcp-config <startupRoot>/startup/claude/mcp.json -n NAME`. They keep the user's default Claude setting sources and permission mode.
 
 | OMP mechanism | Claude Code mechanism |
 | --- | --- |
 | Extension host and `startup_*` tools | `claude-bridge.ts` MCP server `startup` runs the unchanged employee bridge. Tools are `mcp__startup__startup_*`, loaded with ToolSearch `select:`. |
-| Native session identity | Session UUID: the employee `launchId` passed as `--session-id`, matched against Herdr `agent_session {kind:"id"}`. |
+| Native session identity | Session UUID: the employee `launchId` passed as `--session-id`. The bridge reports it with its pid at admission. The coordinator requires it to equal the launch ID and proves that the bridge pid descends from the pane. |
 | Role/loop system suffix | `--append-system-prompt-file`, checked against the admitted profile text each turn. |
 | `begin_turn`, stop continuation | `mcp_tool` hooks: UserPromptSubmit, PostToolUse, Stop. |
 | Tool guard | PreToolUse `command` hook `claude-pretool.ts` with `onFailure:"block"`: it asks the bridge over its socket, and any failure denies the tool. |
 | `end_turn` and exact idle | Transcript end markers (`turn_duration`, interrupt row, StopFailure). |
 | Idle wake via `sendMessage` | An `asyncRewake` waiter starts a task-notification turn; nothing is typed into the composer. |
-| `/startup` command | UserPromptSubmit intercepts the raw `/startup` line before skill expansion. `/startup-retry` is not provided; the 5s retry and `/startup` cover it. |
+| `/startup` and `/startup-retry` commands | UserPromptSubmit intercepts the raw `/startup` and `/startup-retry` lines before skill expansion. Only `/startup-retry` authorizes a manager pid rebind. |
 | Human pane input receipt | Transcript human rows, including images, about 200 ms after submit. |
 
 Known limits:
@@ -155,11 +176,11 @@ Known limits:
 - Images typed directly in a pane are receipted from the transcript after submit; a bridge crash in that window loses the receipt. `/startup -- WORK` is receipted text-only, so send screenshots as a separate message.
 - Claude Code honors `onFailure:"block"` only on `command` and `http` hooks. A failed UserPromptSubmit `mcp_tool` hook lets the prompt run without `begin_turn`; tool calls stay gated by the fail-closed PreToolUse command hook.
 - A transcript ledger failure releases the held turn, blocks tools and refuses later turns until the pane is relaunched.
-- The StopFailure pause and `interactive_ready` for crew reuse are not yet live-verified.
+- The StopFailure pause is not yet live-verified.
 - Employees load the user's Claude hooks, plugins and MCP servers, the same trust model as OMP employees.
 - A full manager boot runs inside one 120s UserPromptSubmit hook; a timeout falls back to the 5s retry.
 - All employees share one Claude subscription's rate limits.
-- A Herdr server restart that resumes with bare `claude --resume` loses the bridge, so the employee is never re-admitted.
+- A terminal restart that resumes with bare `claude --resume` loses the bridge. The employee is then never re-admitted.
 
 ## Boot and input
 
@@ -226,7 +247,7 @@ Every listed argument is required; zero-argument tools take `{}`. `string` and `
 | `startup_hire` | `{requestId: string, role: string, additional: number}`; `role` is one of architect, qa, dev, devops or pa. | Manager only. Reserves identities and returns the durable hire receipt; new manager-led work uses the on-demand `startup_ensure_pa` tool. |
 | `startup_delegate` | `{eventId: string, developers: number}` | Legacy manager operation. Delegates persisted intake and returns the reserved team. Launches continue serially; progress and uncertain launch alerts appear through `startup_staff`. |
 | `startup_activate` | `{employeeIds: string[]}` | Manager only. Queues prepared launches and returns `{activated: employeeIds}`. Uncertain starts require reconciliation; a retry while launching is refused. |
-| `startup_replace` | `{employeeId: string, evidence: JSON}` | Manager only. Reserves a replacement after explicit failure/identity evidence and unresolved-work reconciliation; returns the next generation. Tern additionally requires a saved pane and attested PID, expired presence, and proof that both block and process are absent. |
+| `startup_replace` | `{employeeId: string, evidence: JSON}` | Manager only. Reserves a replacement after explicit failure/identity evidence and unresolved-work reconciliation; returns the next generation. It also needs the proofs in [Terminal](#terminal): an expired connection deadline, an absent pane and an absent attested process. |
 | `startup_intake` | `{eventId: string, input: JSON, amendItemIds: string[]}` | Manager only. Saves external work before delegation and returns the intake record. |
 | `startup_route` | `{inputId: string, disposition: string, reason: string, amendItemIds: string[]}`; `disposition` is one of work, status, control, conversation or decision. | Manager only. Classifies a saved native input and returns the routed record. |
 | `startup_input` | `{inputId: string, offset: number}` | Manager or assigned active crew with input scope. Returns a 4096-character page and continuation metadata. |
@@ -266,7 +287,7 @@ Observation collection failures, individual invalid observations and queue read 
 
 Canonical queues support arrays and objects containing either `items` or `rows`. Capture and item transitions preserve that container and its unknown metadata. A document containing both keys is ambiguous and requires explicit repair. Coordinator restarts preserve crews, employee generations, native transcripts and history; interrupted active claims and held grants remain recorded for manager reconciliation rather than replaying work.
 
-Idle/done/blocked/unknown snapshots become timestamped durable manager alerts. Working state remains queryable without generating manager inbox traffic. Herdr state sequences are server-wide: forward jumps between observations of one employee are valid; regressions report a gap. Idle/done never settle a claim. Heartbeats and working animation never reset semantic progress. The watchdog checks claims, queue progression, unclassified input, employee presence, manager presence and due deadlines. Polling can report gaps; it does not promise replay of every unseen intermediate lifecycle transition.
+Idle/done/blocked/unknown snapshots become timestamped durable manager alerts. Working state remains queryable without generating manager inbox traffic. Each employee numbers its own lifecycle samples. The coordinator refuses a skipped or reversed sequence. Idle/done never settle a claim. Heartbeats and working animation never reset semantic progress. The watchdog checks claims, queue progression, unclassified input, employee presence, manager presence and due deadlines. Polling samples the lifecycle on each heartbeat. It does not replay a transition that happened between two samples.
 
 Manager `startup_claim` and native wake/continuation selection share an actionable priority order: current failures/questions, crew technical reports, then other unresolved alerts, with sequence preserved within each class. Selection reads only the recipient's pending inbox and unresolved claims. Routine PA reports and lifecycle observations stay durable but do not trigger manager inference. Current state proves recovery before stale presence/progress/item/input/settlement alerts are deferred; missing pane runtime presence is distinct from fresh control polling. Unknown alerts remain actionable. `STARTUP_INBOX` exposes the deferred count, latest PA summary and the exact next selected message with `startup_claim {}`. This selection is already prioritized; no administrative walk is required. An outstanding claim clears the next-claim receipt. Deferred records remain pending with original IDs/payloads; they are not silently acknowledged or discarded. Other employee inboxes remain FIFO.
 
@@ -295,8 +316,8 @@ The separate owner `archive` operation records an archive in the old root; it is
 - An interrupted prepared launch or retained launch lock requires explicit ownership/identity reconciliation. Do not create a second runtime to conceal uncertainty.
 - The detached coordinator survives manager process loss, but it is not installed as an OS-supervised service. Automatic recovery from coordinator process death is not established.
 - Coordinator restart fences unresolved work. Metadata reconnection restores the control channel; technical work remains blocked until saved uncertain claims/grants are reconciled. No uncertain mutation is replayed. Explicit claim reconciliation restores a ready crew to waiting only after all uncertain member claims/grants are resolved. Exact reconciliation retries retain their original evidence and do not reset completed assignments.
-- Native restore must retain the named profile, generated bootstrap, bound cwd, original native root transcript and, on Herdr, its explicit integration. Preservation of those flags by Herdr/native restore remains unproven. Bare `omp --resume` is not acceptance evidence for employee admission.
-- Live two-crew creation, direct pane input routing, real deadline fault detection, PA recovery and explicit same-transcript resumes passed on Herdr on 2026-10-15. See [live evidence](../../docs/startup-v7/live-acceptance.json). This does not establish Tern acceptance. Automatic restore, OS restart and V6 migration remain unverified/unsupported boundaries.
+- Native restore must keep the named profile, generated bootstrap, bound cwd and original native root transcript. Preservation of those flags by a terminal restore or a native restore is unproven. Bare `omp --resume` is not acceptance evidence for employee admission.
+- On 2026-10-15, live two-crew creation, pane input routing, deadline fault detection, PA recovery and same-transcript resumes passed under an earlier terminal backend. See [live evidence](../../docs/startup-v7/live-acceptance.json). The registry terminal path has no live acceptance yet. Automatic restore, OS restart and V6 migration remain unverified/unsupported boundaries.
 
 ## Host integration
 
@@ -311,7 +332,7 @@ Ronin, or any other local host, observes and drives a Startup through the coordi
 | `unsupported` | A duty row exists or cannot be read. V6 duties are not migrated. |
 | `recovery-required` | A queue intent is pending, the queue file is ambiguous or invalid, the manager binding failed, a manager runtime is uncertain or abandoned, or a claim, grant, or assignment is in reconciliation. |
 | `missing` | The manager has no runtime yet. |
-| `offline` | The manager runtime is not ready, its poll is stale, Herdr observed it offline, or the latest supervision pass recorded an error. |
+| `offline` | The manager runtime is not ready, its poll is stale, its saved state is offline, or the latest supervision pass recorded an error. |
 | `stale` | The owner lease has lapsed, supervision last completed past the connection deadline, a watched item's recorded progress is past the progress deadline, or unclassified input is past that deadline. |
 | `live` | None of the above. |
 
@@ -330,7 +351,7 @@ bun run --cwd extensions/startup typecheck
 bun test extensions/startup/tests
 ```
 
-Tests use real SQLite and owned Unix sockets, fixture Herdr executables, and an owned detached runtime. They cover authority, complete crews, lifecycle without settlement, PA/progress deadlines, raw input/images, role routing, admission failures and installation ownership.
+Tests use real SQLite and owned Unix sockets, an in-process fake terminal, a fake registry command and an owned detached runtime. They never run a real terminal. They cover authority, complete crews, lifecycle without settlement, PA/progress deadlines, raw input/images, role routing, admission failures and installation ownership.
 
 The compiled OMP guard probe uses an isolated offline provider and records executable/source hashes, admitted/denied/disconnected/synthetic stages and a guard-removal negative control:
 
@@ -340,7 +361,7 @@ python3 extensions/startup/probes/run-v7-guards.py \
   --omp-source /absolute/path/to/matching/OMP/src/extensibility/extensions/runner.ts
 ```
 
-Inspect the artifact's actual status/checks and source hashes before treating it as current proof. [V6 acceptance](probes/v6-acceptance.md) remains historical evidence for the retained V6 implementation. No normal-profile installation, live Herdr control, publication or version change is implied by running repository checks.
+The repository does not store an evidence file. The command above writes a new one. Inspect its status, checks and source hashes before you treat it as current proof. [V6 acceptance](probes/v6-acceptance.md) remains historical evidence for the retained V6 implementation. Repository checks do not install into a normal profile, control a live terminal, publish or change a version.
 
 ## Owner host control and connection lifetime
 
@@ -352,18 +373,18 @@ A live `settings_apply` whose response is lost throws `HostControlUncertainError
 - `create`: scope, requestId, skillsRoot, executionLimit, harness, expectedOwnerEpoch=0 and expectedRevision=0. Initializes a cold root; it does not manufacture a manager process.
 - `select`: validates the binding and reads it without a lease or process start.
 - `status`, `staff`, `progress`, `alerts`: optional bounded `query` with limit and queue/staff/team/input cursors. These reuse the typed host status, queue/team progress and supervision reasons. Offline state is explicit unavailable.
-- `associations`: required `after` (null or last employee ID) and `limit` (1-64). Reads the live Herdr owner through `GET /host/associations?limit=64`; later pages pass `after`. Tern and offline/archived owners return explicit unavailable.
+- `associations`: required `after` (null or last employee ID) and `limit` (1-64). Reads the live owner through `GET /host/associations?limit=64`. Later pages pass `after`. Offline and archived owners return an explicit unavailable result.
 - `settings`: saved future-launch selections and current connection-bound observations; optional limit and after launch cursor. Catalog/effective absence is unavailable, never inferred from requested settings.
 - `settings_draft`: validates a selection without writing. `settings_apply`: requestId, expected owner epoch/store revision and baseSettingsRevision; receipt includes saved scope/provenance.
 - `resume`: expected epoch/revision plus requestId. Observes the saved native manager identity before invoking the existing launcher. Missing identity is `missing_session`; a lost result remains `uncertain`. Neither outcome creates a replacement manager or retries an uncertain dispatch.
 - `archive`: expected epoch/revision plus requestId. Preserves history and refuses a live owner, outstanding work or a saved launch intent. Shares the launch exclusion lock; an archived root cannot start an owner.
 - `receipt`: read by requestId after a lost response. Identical replay returns the recorded result, conflicting payloads fail, and receipt lookup never re-executes a mutation.
 
-`associations` exports `hostAssociationQuerySchema`, `hostAssociationRowSchema`, `hostAssociationPageSchema`, `HostAssociationRow` and `HostAssociationPage` from `src/runtime-contracts.ts`; the command/response unions and `executeHostControl` remain in `host-control.ts`. The observed page contains the full canonical scope, owner ID/epoch, store revision, owner-clock observation time, selected Herdr session, lease expiry, connection deadline, total, next cursor and bounded rows. `nextCursor` is the last returned employee ID; pass it unchanged. Unknown cursors fail. Pages are separate snapshots: re-read and compare owner/epoch/revision before using a selection; pagination is not an atomic multi-page snapshot.
+`associations` exports `hostAssociationQuerySchema`, `hostAssociationRowSchema`, `hostAssociationPageSchema`, `HostAssociationRow` and `HostAssociationPage` from `src/runtime-contracts.ts`; the command/response unions and `executeHostControl` remain in `host-control.ts`. The observed page contains the full canonical scope, owner ID/epoch, store revision, owner-clock observation time, saved terminal name, lease expiry, connection deadline, total, next cursor and bounded rows. `nextCursor` is the last returned employee ID; pass it unchanged. Unknown cursors fail. Pages are separate snapshots: re-read and compare owner/epoch/revision before using a selection; pagination is not an atomic multi-page snapshot.
 
-A row with `status: "current"` publishes only its employee/role/generation, saved launch ID/harness, actual admitted native session/terminal ID, canonical source and last observation/poll times. It requires an exact connected owner/root/employee/generation/launch/harness/native-session record, matching source, ready/error-free runtime and fresh timestamps within the current owner lease. Other rows have `status: "unavailable"` and a typed reason, with no native target. The read uses one deferred SQLite transaction and does not renew a lease, observe native processes, launch, change settings or expose credentials, digests, connection epochs or bootstrap payloads. A ready admission itself records a native observation; manager rows may have no separate lifecycle state sequence.
+A row with `status: "current"` publishes only its employee/role/generation, saved launch ID/harness, actual admitted native session/pane ID, canonical source and last observation/poll times. It requires an exact connected owner/root/employee/generation/launch/harness/native-session record, matching source, ready/error-free runtime and fresh timestamps within the current owner lease. Other rows have `status: "unavailable"` and a typed reason, with no native target. The read uses one deferred SQLite transaction and does not renew a lease, observe native processes, launch, change settings or expose credentials, digests, connection epochs or bootstrap payloads. A ready admission itself records a native observation; manager rows may have no separate lifecycle state sequence.
 
-This is a bounded persisted association, not a fresh native census or atomic native control. Startup supplies no `hostId`, `remote` or `bootId`. SYT-9099 owns composition with the configured/authenticated Ronin endpoint, comparing canonical scope and Herdr session plus a new native observation matching terminal ID, harness and exact native session. It must preserve the actually reported nullable native `bootId`, never substitute Startup epochs, reject stale/missing/ambiguous results and revalidate owner/generation/launch on selection. SYT-9103 consumes that shared bridge. Opaque native handles, names, pane labels and transcript suffixes are not identity sources.
+This is a bounded persisted association, not a fresh native census or atomic native control. Startup supplies no `hostId`, `remote` or `bootId`. SYT-9099 owns composition with the configured/authenticated Ronin endpoint, comparing canonical scope and terminal name plus a new native observation matching pane ID, harness and exact native session. It must preserve the actually reported nullable native `bootId`, never substitute Startup epochs, reject stale/missing/ambiguous results and revalidate owner/generation/launch on selection. SYT-9103 consumes that shared bridge. Opaque native handles, names, pane labels and transcript suffixes are not identity sources.
 
 Owner commands and reports require one current adapter connection epoch tied to owner, launch, generation, harness and native session. Admission is a long-lived Bun Unix WebSocket; existing command HTTP requests are authorized only while that channel remains current. Re-admission revokes the prior epoch. Disconnect/error, shutdown, native identity switch, retirement and owner replacement revoke old authority. Heartbeat expiry bounds undetected channel loss; it does not prove process death. An uncertain mutation is not replayed on reconnection, and committed receipts remain available.
 

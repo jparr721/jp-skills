@@ -1,9 +1,8 @@
-import { existsSync, lstatSync, mkdirSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { z } from "zod";
-import { assertStartupPath, canonicalStartupRoot, ensureStartupRoot, StartupBootError } from "./boot";
+import { assertStartupPath, ensureStartupRoot, StartupBootError } from "./boot";
 import type { Json } from "./contracts";
-import type { Environment } from "./employee-entry";
 
 type ClaudeFiles = Readonly<{ settingsFile: string; mcpFile: string }>;
 type BridgeInput = Readonly<{ bun: string; skillsRoot: string }>;
@@ -66,38 +65,6 @@ export function writeClaudeFiles(input: Readonly<{ startupRoot: string; skillsRo
   privateFile(files.settingsFile, JSON.stringify(claudeSettings(input)));
   privateFile(files.mcpFile, JSON.stringify(claudeMcpConfig(input)));
   return files;
-}
-const settingsSchema = z.looseObject({ hooks: z.looseObject({ SessionStart: z.array(z.looseObject({ hooks: z.array(z.looseObject({ type: z.string(), command: z.string().optional() })) })).optional() }).optional() });
-export function claudeIntegrationPath(environment: Environment): string {
-  const configuredRoot: string | undefined = environment.CLAUDE_CONFIG_DIR;
-  if (configuredRoot === undefined) throw new StartupBootError("Claude Startup requires CLAUDE_CONFIG_DIR to name the selected Startup root");
-  const directory: string = canonicalStartupRoot(configuredRoot, false);
-  const configured: string = join(directory, "hooks", "herdr-agent-state.sh");
-  const settings: string = join(directory, "settings.json");
-  assertStartupPath(directory, configured, "file");
-  assertStartupPath(directory, settings, "file");
-  if (!existsSync(configured) || !existsSync(settings))
-    throw new StartupBootError(`Startup requires the managed Herdr Claude integration; run herdr integration install claude so ${configured} and ${settings} exist`);
-  for (const path of [configured, settings]) {
-    const stat = lstatSync(path);
-    if (stat.isSymbolicLink() || !stat.isFile() || (stat.mode & 0o077) !== 0)
-      throw new StartupBootError(`Claude integration file must be a regular owner-only file under the selected Startup root: ${path}`);
-  }
-  const path: string = realpathSync(configured);
-  const source: string = readFileSync(path, "utf8");
-  if (!/^# HERDR_INTEGRATION_ID=claude$/m.test(source) || !/^# HERDR_INTEGRATION_VERSION=[1-9]\d*$/m.test(source))
-    throw new StartupBootError(`Startup requires the managed Herdr Claude integration headers in ${configured}; reinstall it with herdr integration install claude`);
-  let raw: unknown;
-  try { raw = JSON.parse(readFileSync(settings, "utf8")); }
-  catch (error: unknown) {
-    throw new StartupBootError(`Claude settings are not valid JSON: ${settings}: ${error instanceof Error ? error.message : String(error)}`);
-  }
-  const parsed = settingsSchema.safeParse(raw);
-  if (!parsed.success) throw new StartupBootError(`Claude settings are not valid hook configuration: ${settings}: ${parsed.error.message}`);
-  const commands: readonly string[] = (parsed.data.hooks?.SessionStart ?? []).flatMap((entry) => entry.hooks.flatMap((entry) => entry.type === "command" && entry.command !== undefined ? [entry.command] : []));
-  if (!commands.some((command) => command.includes(configured) || command.includes(path)))
-    throw new StartupBootError(`Herdr Claude integration ${configured} is not registered as a SessionStart hook in ${settings}; reinstall it with herdr integration install claude`);
-  return path;
 }
 const trustSchema = z.looseObject({ projects: z.record(z.string(), z.looseObject({ hasTrustDialogAccepted: z.boolean().optional() })).optional() });
 export function requireClaudeTrust(input: Readonly<{ boundRoot: string; startupRoot: string; claudeJson: string }>): void {

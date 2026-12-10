@@ -1,0 +1,33 @@
+{
+  "schema": 1,
+  "kind": "agent",
+  "name": "claude",
+  "detect": {
+    "env": [
+      "CLAUDECODE"
+    ]
+  },
+  "probe": [
+    "claude",
+    "--version"
+  ],
+  "start": [
+    "claude",
+    "--session-id",
+    "{session}",
+    "{flags...}",
+    "{prompt}"
+  ],
+  "session": "uuid4",
+  "flags": {
+    "model": [
+      "--model",
+      "{value}"
+    ]
+  },
+  "transcript": {
+    "path": "{claude_home}/projects/{cwd_slug}/{session}.jsonl",
+    "format": "claude-jsonl"
+  },
+  "notes": "Trust is recorded per folder, and a subfolder of a trusted folder needs no prompt. Start workers in a folder that the operator already trusts, or under one."
+}

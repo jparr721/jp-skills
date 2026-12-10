@@ -9,7 +9,8 @@ import { priorEventCount, splitLines, TranscriptTail } from "./src/claude-ledger
 import { bridgeRequestSchema, startupRoot as selectedStartupRoot, waiterSocketPath } from "./src/claude-waiter";
 import { jsonSchema, type Json } from "./src/contracts";
 import { assertNativeTranscript, installLaunchedEmployeeWith, type Environment } from "./src/employee-entry";
-import { integrationPath, launchRuntimeHost, readPrivateJson } from "./src/v7-launch";
+import { detectTerminal } from "./src/terminal-runtime";
+import { launchRuntimeHost, readPrivateJson } from "./src/v7-launch";
 
 const requestSchema = z.looseObject({ jsonrpc: z.literal("2.0"), id: z.union([z.string(), z.number()]).optional(), method: z.string(), params: z.unknown().optional() });
 const initializeSchema = z.looseObject({ protocolVersion: z.string().min(1) });
@@ -22,7 +23,7 @@ export function claudeEntryConfig(environment: Environment, sessionId: string, t
     startupRoot: environment.STARTUP_ROOT ?? null,
     skillsRoot: resolve(environment.STARTUP_SKILLS_ROOT ?? join(import.meta.dir, "../..")),
     environment, launch: launchRuntimeHost,
-    harness: "claude", root: claudeRoot({ sessionId, transcript }), integration: integrationPath,
+    harness: "claude", root: claudeRoot({ sessionId, transcript }), detect: () => detectTerminal(),
     nativeLimit: () => { throw new StartupBootError("Claude Code has no native root concurrency setting; set STARTUP_EXECUTION_LIMIT explicitly and retry Startup"); },
   };
 }
@@ -130,7 +131,7 @@ async function serve(): Promise<void> {
     sessionId, cwd: process.cwd(), formatGuardMs: 10000, transcript: () => transcript,
     instructions: manifest === undefined ? null : readFileSync(manifest.replace(/\.json$/, ".prompt.md"), "utf8"),
   });
-  if (manifest !== undefined) installLaunchedEmployeeWith(shim.host, manifest, claudeRoot({ sessionId, transcript: () => transcript }));
+  if (manifest !== undefined) installLaunchedEmployeeWith(shim.host, manifest, claudeRoot({ sessionId, transcript: () => transcript }), () => detectTerminal());
   else {
     Bun.plugin({ name: "startup-claude-omp-settings", setup(build): void {
       build.module("@oh-my-pi/pi-coding-agent/task/settings", () => ({ loader: "object", exports: { cfgTaskMaxConcurrency: { get: (): never => { throw new StartupBootError("OMP task settings are unavailable in Claude Code"); } } } }));

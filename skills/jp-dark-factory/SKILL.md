@@ -6,7 +6,7 @@ description: Use when driving an entire Linear epic or multi-ticket task to merg
 # Dark Factory
 
 ## Execution backend
-Use the bounded host and its real dispatch, nesting and review tools as specified in the shared workflow policy. The coordinator owns the frozen queue and assignment state; the ledger below is only a reporting view. Its documented capability blockers take precedence over any later pane or fan-out instruction. Herdr and Tern are optional presentation backends, not substitutes for coordinator receipts.
+Use the bounded host and its real dispatch, nesting and review tools as specified in the shared workflow policy. The coordinator owns the frozen queue and assignment state; the ledger below is only a reporting view. Its documented capability blockers take precedence over any later pane or fan-out instruction. A registered terminal from the `jp-workers` registry is optional. It shows workers in panes and never replaces coordinator receipts.
 
 Startup is optional and independent of the pane backend. Use an already selected Startup only
 when the user wants it; never create, select, install, boot, or hire a Startup to run the
@@ -77,7 +77,7 @@ The only required input is the Linear task ID. Everything else has a default; co
 | `AUTH_TOKEN` | (empty) | Optional session cookie / bearer token for QA, supplied once and propagated via an approved environment channel. Needed for authenticated preview or deployed proof. If absent or expired, one question bubbles up; record only its disposition, never the value. |
 | `WORKTREE_MODE` | `local` | `local` (git worktree under `<home>/worktrees/<repo>/<branch>` per the `jp-pipeline` Step 1b contract, where `<home>` is `$JP_SKILLS_HOME` else `$XDG_CONFIG_HOME/jp-skills` else `~/.config/jp-skills`) or `vm` (Conductor `{worktree_id: vm_ip}`). Pipelines create their own trees there; the orchestrator checkout stays bookkeeping-only. |
 | `STACK_MODE` | `auto` | `auto` (stack along DAG edges with `--base` chains, fall back to flat with reason) / `stacked` (fail loudly instead of falling back) / `flat` (current behavior: every PR targets `TARGET_BRANCH`). |
-| `BACKEND` | `auto` | `auto` selects compatible Herdr inside Herdr, otherwise reachable Tern, otherwise `in-process`; `herdr`, `tern`, or `in-process` selects explicitly. If a selected backend cannot safely launch a worker, use in-process and record why. |
+| `BACKEND` | `auto` | `auto` runs `workers.py detect` from the `jp-workers` skill and uses the matching terminal. With no match, `auto` uses `in-process`. The name of a registered terminal or `in-process` selects explicitly. If a selected backend cannot safely launch a worker, use in-process and record why. |
 | `STARTUP_MODE` | `auto` | `auto` may use an already selected Startup, otherwise runs standalone; `off` runs independently even if one exists. Never boot or select a Startup for this factory. |
 
 The factory selects its per-change review cap before dispatch, at most three and subject to any stricter inherited cap. Each pipeline owns its ticket's QA; newly discovered follow-ups are recorded for a separate run.
@@ -108,14 +108,15 @@ digraph dark_factory {
 ## Step 0 - Precondition and epic branch (blocking)
 
 1. **Resolve `jp-pipeline`.** Check the installed registry and configured skills checkout. Repair a missing link when authorized; continue independent intake and planning while recovering access. Preserve coordinator state and required review and verification gates.
-2. **Discover the execution backend.** Resolve `BACKEND` before dispatch. In `auto`, prefer
-   Herdr only when `HERDR_ENV=1` and its server/API preflight succeeds; otherwise use Tern
-   when `tern` is installed and its session is reachable, else use in-process. Explicit
-   `herdr` or `tern` attempts that backend and falls back in-process if unavailable, recording
-   the reason. No install recommendation or terminal is required. Do not control Herdr from
-   outside Herdr. Read `references/herdr-panes.md` for Herdr or
-   `references/tern-panes.md` for Tern before any pane operation. Discover only; allocate
-   after the parameter gate. Record the selected backend and its run-owned identifiers.
+2. **Discover the execution backend.** Resolve `BACKEND` before dispatch. In `auto`, run
+   `python3 <workers>/scripts/workers.py detect`. `<workers>` is the folder of the installed
+   `jp-workers` skill, else `$JP_SKILLS_REPO/skills/jp-workers`. If the reply names a
+   terminal, select it. If the reply names no terminal, select in-process. If `BACKEND` names
+   a registered terminal and `detect` reports a different terminal or none, use in-process and
+   record the reason. No install recommendation or terminal is required. If `detect` finds no
+   terminal, run no pane command. Read `references/terminal-panes.md` before any pane
+   operation. Discover only; allocate after the parameter gate. Record the selected backend
+   and its run-owned identifiers.
    Resolve `STARTUP_MODE` separately: use an existing Startup only when selected and not opted
    out; otherwise run directly. A missing Startup never blocks the pipeline. For `off`, verify
    the worker launch excludes automatic Startup extension loading; use the selected backend's
@@ -145,15 +146,13 @@ Before dispatch, resolve the parameters from the request and defaults. Ask only 
 5. **Linear team** - the team under which sub-orchestrators file `follow-up` / `qa-found`
    tickets (resolve via `list_issue_labels`/team metadata if not obvious from the task).
 6. **`STACK_MODE`** - `auto` (stack along DAG edges, flat fallback) vs `stacked` (no fallback — stacking failure stops and escalates) vs `flat` (every PR targets `TARGET_BRANCH`, pre-patch behavior). Default `auto`.
-7. **`BACKEND`** - `auto`, `herdr`, `tern`, or `in-process` as defined above. Resolve once;
-   terminal failure falls back in-process without duplicating an active worker.
-8. **`WORKER_AGENT`** - for Herdr, `same` or a supported installed agent kind; for Tern,
-   `omp` (the supported launch recipe in `references/tern-panes.md`). Require the executable
-   on `PATH`; otherwise use in-process. In-process uses the host's subagent mechanism.
-9. **`PANE_LAYOUT` / `PANE_FOCUS`** - Herdr supports the layouts and focus options in
-   `references/herdr-panes.md`. Tern uses a tab per worker in the selected session; it does
-   not promise background focus. If that would disturb the user, choose in-process.
-10. **`WORKER_TIMEOUT`** - milliseconds before inspecting a stalled worker; default `7200000`.
+7. **`BACKEND`** - `auto`, `in-process` or the name of a registered terminal, as defined above.
+   Resolve it once. If the terminal fails, fall back to in-process without a second live worker
+   for the ticket.
+8. **`WORKER_AGENT`** - the bounded host starts each pane worker with the agent of the root.
+   Require the executable on `PATH`. If it is missing, use in-process. In-process uses the
+   host's subagent mechanism.
+9. **`WORKER_TIMEOUT`** - milliseconds before inspecting a stalled worker; default `7200000`.
 
 Decide backend and Startup mode once at this gate; never re-ask per ticket. The user may set
 `STARTUP_MODE=off` at invocation or change it before dispatch.
@@ -207,9 +206,9 @@ Maintain this table for reporting. One row per ticket; coordinator state remains
 | Ticket | Title (<=6 words) | Wave | Sub-orchestrator | Pane | Pipeline | PR | Deck | Deps | Status | Residual risk (<=12 words) |
 |--------|-------------------|------|------------------|------|----------|----|------|------|--------|----------------------------|
 
-`Pane` is `<backend>:<worker>@<pane-or-block-id>` in pane mode, or `in-process`. Record
-the run header once with backend, session/window where applicable, worker agent and layout;
-record fallback reasons without secrets.
+`Pane` is `<terminal>:<worker>@<pane-id>` in pane mode, or `in-process`. Record
+the run header once with the backend and the worker agent. Record fallback reasons without
+secrets.
 
 `Status` is one of `QUEUED | PIPELINE_RUNNING | PR_OPEN | MERGED | BLOCKED`.
 
@@ -233,7 +232,7 @@ ticket:          SYT-xxx
 status:          DONE | BLOCKED | NEEDS_DECISION | IN_PROGRESS
 pr:              <ready PR URL | none + reason>
 verify-mode:     <local | ci-only>
-backend:         <herdr | tern | in-process>
+backend:         <registered terminal name | in-process>
 head:            <exact tested PR head SHA | none + reason>
 checks:          <PASS | FAIL | PENDING + required check state at head>
 review:          <PENDING_FINAL | COMPLETE | BLOCKED>
@@ -289,13 +288,13 @@ For each wave, in dependency order:
   completion notifications, then resume and refresh capacity. Keep status updates short; an idle
   supervisor must not hold a slot. Evidence: `sidebar/pipeline.md` and
   `runrecords/feasibility.md` in the SYT-9093 run record.
-- Launch up to `MAX_PARALLEL` workers per wave using the selected backend reference:
-  `references/herdr-panes.md` or `references/tern-panes.md`. Record every allocated identity.
+- Launch up to `MAX_PARALLEL` workers per wave with the pane reference,
+  `references/terminal-panes.md`. Record every allocated identity.
   Pane cwd is the orchestrator checkout; each pipeline creates its own worktree under
   `<home>/worktrees/<repo>/<branch>` in local mode or uses Conductor in vm mode. Use the
   ticket's `gitBranchName`. In-process uses the same brief and outcome schema.
 - Launch same-wave workers concurrently and collect only their bounded outcomes. Inspect stalled
-  or blocked workers using the selected reference; do not equate idle with successful completion.
+  or blocked workers using the pane reference; do not equate idle with successful completion.
   On failure, reconcile ownership and process state before retrying or falling back. A ticket
   must never have a live pane worker and an in-process worker at the same time.
 - Give each sub-orchestrator the **Sub-orchestrator Brief** (section 6) with the invocation:
@@ -334,7 +333,7 @@ factory-wide review after all implementation is ready:
   check, and deck states. `none` or `PENDING` is valid when explained; it never becomes a pass.
 - Record final-review findings and fix actionable defects before declaring the epic complete.
 
-Collect per the selected backend reference or the in-process result; request a corrected block
+Collect per the pane reference or the in-process result; request a corrected block
 from the same owner, never dispatch a second pipeline.
 
 If an outcome is `BLOCKED` / `NEEDS_DECISION`, investigate and resolve the issue using available evidence and authorized alternatives. Return a corrected brief to the owner and continue independent tickets. Ask the user only for a decision or permission that is actually needed and cannot be resolved from context.
@@ -342,7 +341,7 @@ If an outcome is `BLOCKED` / `NEEDS_DECISION`, investigate and resolve the issue
 If CI is red after a DONE outcome (a race with a post-push check): dispatch a **targeted Fix
 agent** on that ticket's worktree with the specific failing CI output (handle only - no raw
 logs). It fixes, re-verifies in the ticket's `verify-mode`, and pushes. You only read its
-one-line result. In pane mode use a run-owned ephemeral pane per the selected reference; retain
+one-line result. In pane mode use a run-owned ephemeral pane per the pane reference; retain
 it on failure and close only after successful collection.
 
 ### 5.4 PR MERGE (topological order; skipped when `AUTO_MERGE=false`)
@@ -403,7 +402,7 @@ Runs only when every fixed-queue ledger row is `MERGED` and required post-merge 
   about 1.02 GiB while preserving its deck and leaving other worktrees and processes untouched.
 - Verify `git worktree list` against the remaining open or active tickets, not a blanket rule that
   only the orchestrator worktree may remain.
-- Close only the Herdr or Tern panes/tabs/workspaces this run created and recorded. Keep
+- Close only the panes this run created and recorded, with `workers.py close`. Keep
   blocked or failed workers open for inspection. Never close the caller's or another client's
   resources or stop a shared server, daemon, or session.
 - In `vm` mode, return Conductor VMs to the pool.
@@ -533,13 +532,14 @@ Epic closure cannot proceed while any ticket lacks its required QA pass or a dec
 - **Context:** if any outcome block exceeds the schema, ask its existing owner to correct it. Protect your context.
 - **Stack driver owns stack traffic, principal owns merges.** The driver retargets, rebases, and re-greens; it never runs `gh pr merge` itself. No second driver per run.
 - **Flat is always a valid fallback.** Stacking failure records a reason and continues flat — never a stall, never a silent unstacked merge of a chained child (retarget first, then merge).
-- **Backend isolation:** Herdr pane commands require `HERDR_ENV=1`; Tern uses only recorded
-  run-owned blocks. Neither is required for in-process work.
-- **One live agent per pane.** Avoid focus changes where supported; if Tern's focus behavior is
-  unsuitable, use in-process. Never close resources this run did not create or stop shared daemons.
+- **Backend isolation:** Pane commands run only after `workers.py detect` reports a terminal.
+  They target only recorded run-owned pane ids. In-process work needs no terminal.
+- **One live agent per pane.** Use in-process for a terminal that moves the focus of the user
+  to each new pane. Never close resources this run did not create or stop shared daemons.
 - **Pane output is not context.** Read only the bounded outcome or outcome file.
-- **A stalled worker is inspected, not duplicated.** Reconcile process state before retry or
-  in-process fallback; Herdr `agent_not_ready` is not a reason to relaunch.
+- **A stalled worker is inspected, not duplicated.** Inspect it with `workers.py pane-process`
+  and `workers.py pane-status` before any retry or in-process fallback. A pane that is not
+  ready is not a reason to relaunch.
 
 ## 8b. Recurring-block escalation (do not let lanes languish)
 
@@ -636,8 +636,8 @@ required review and QA evidence.
 | Phase | Who runs | What the principal keeps |
 |-------|----------|-----------------------------|
 | Step 0 precondition + branch | Main thread (skill check + backend discovery + git + Linear MCP) | pipeline-present boolean, backend and owned ids, epic id, title, current branch |
-| Pane lifecycle | Principal only (allocate, launch, prompt, collect, close) | tab/pane ids per ticket |
-| Step 1 param gate | Main thread + user | `AUTO_MERGE`, `MAX_PARALLEL`, `VERIFY_MODE`, `AUTH_TOKEN` (redacted), team, `STACK_MODE`, `BACKEND`, worker and applicable pane settings |
+| Pane lifecycle | Principal only (allocate, launch, prompt, collect, close) | pane ids per ticket |
+| Step 1 param gate | Main thread + user | `AUTO_MERGE`, `MAX_PARALLEL`, `VERIFY_MODE`, `AUTH_TOKEN` (redacted), team, `STACK_MODE`, `BACKEND`, `WORKER_AGENT`, `WORKER_TIMEOUT` |
 | PLAN | Planner agent (own pane in pane mode) | DAG + waves + stack chains + per-ticket branches |
 | FAN-OUT | Sub-orchestrators (parallel, each runs `jp-pipeline`) + stack driver | Outcome blocks + PR URLs + per-ticket stack-mode + pane ids |
 | Scope check | Main thread (Linear MCP) | remaining IDs outside the fixed queue |
@@ -690,11 +690,11 @@ required review and QA evidence.
   writer even though it is not a worktree: two processes editing the same schema file is exactly the
   conflict the one-writer rule exists to prevent. Park any duplicate directory before relaunching a
   repository lane, and key repo locks on the repository, not the worktree path.
-- **Controlling Herdr from outside Herdr.** Use Tern or in-process instead.
+- **Running pane commands with no detected terminal.** Use in-process unless `workers.py detect` reports a terminal.
 - **Letting workers allocate panes.** One pane per worker, principal-owned.
 - **Reading a pane's implementation output.** Outcome block or outcome file only.
 - **Stealing focus.** Use a backend whose focus behavior is acceptable, or use in-process.
-- **Closing a tab the run did not create.** Record and close only your own ids.
+- **Closing a pane the run did not create.** Record and close only your own ids.
 - **Running a ticket both in a pane and in-process.** One execution path per ticket.
 
 $ARGUMENTS

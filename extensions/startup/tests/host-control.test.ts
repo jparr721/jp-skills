@@ -5,9 +5,10 @@ import { hostname, tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { executeHostControl as executeTypedHostControl, hostControlResponseSchema, hostControlReceiptSchema, HostControlUncertainError, type HostControlRuntime } from "../host-control";
 import { type Scope } from "../src/contracts";
-import { prepareManagerLaunch, launchRuntimeHost, type RuntimeHostConfig } from "../src/v7-launch";
+import { prepareManagerLaunch, launchRuntimeHost, managerProcessInstance, type RuntimeHostConfig } from "../src/v7-launch";
 import { openCoordinator, serveCoordinator } from "../src/coordinator";
 import { openStore, ownerControlOperationPath, readOwnerControl } from "../src/store";
+import { createFakeTerminal } from "./support/fake-terminal";
 
 async function executeHostControl(value: unknown, runtime: HostControlRuntime) {
   const response = await executeTypedHostControl(value, runtime);
@@ -89,7 +90,7 @@ test("cold resume cannot create a replacement manager and cross-root requests fa
 });
 
 function runtimeConfig(f: ReturnType<typeof fixture>): RuntimeHostConfig {
-  return { name: f.scope.name, skillsHome: f.scope.skillsHome, startupRoot: f.scope.startupRoot, stateDirectory: f.scope.startupRoot, boundRoot: f.scope.boundRoot, skillsRoot: f.create.skillsRoot, socketPath: join(f.scope.startupRoot, "runtime.sock"), profile: "default", managerSession: f.scope.managerSession, managerFile: join(f.scope.startupRoot, "manager.jsonl"), managerPaneId: "w1:p1", managerCredential: "private-fixture", herdrSession: "fixture", workspaceId: "w1", herdrBinary: "herdr", herdrIntegration: "/fixture/herdr-agent-state.sh", ownerGeneration: 1, policy: { tickMs: 1000, paCadenceMs: 60000, progressDeadlineMs: 300000, connectionDeadlineMs: 30000, executionLimit: 4 } };
+  return { name: f.scope.name, skillsHome: f.scope.skillsHome, startupRoot: f.scope.startupRoot, stateDirectory: f.scope.startupRoot, boundRoot: f.scope.boundRoot, skillsRoot: f.create.skillsRoot, socketPath: join(f.scope.startupRoot, "runtime.sock"), profile: "default", managerSession: f.scope.managerSession, managerFile: join(f.scope.startupRoot, "manager.jsonl"), managerPaneId: "p0", managerCredential: "private-fixture", terminal: "fake", managerPid: process.pid, managerInstance: managerProcessInstance, ownerGeneration: 1, policy: { tickMs: 1000, paCadenceMs: 60000, progressDeadlineMs: 300000, connectionDeadlineMs: 30000, executionLimit: 4 } };
 }
 test("uncertain resume is looked up without replay and concurrent creates cannot duplicate initialization", async () => {
   const f = fixture();
@@ -105,6 +106,17 @@ test("uncertain resume is looked up without replay and concurrent creates cannot
   expect(await executeHostControl(request, runtime)).toMatchObject({ state: "uncertain", sideEffects: "owner_resumed" });
   expect(await executeHostControl({ kind: "receipt", scope: f.scope, requestId: request.requestId }, runtime)).toMatchObject({ state: "uncertain" });
   expect(dispatches).toBe(1);
+});
+test("a failed manager lookup during resume is not proof of a missing session and records no receipt", async () => {
+  const f = fixture();
+  await executeHostControl(f.create, f.runtime);
+  writeFileSync(join(f.scope.startupRoot, "runtime-config.json"), JSON.stringify(runtimeConfig(f)), { mode: 0o600 });
+  const snapshot = readOwnerControl(f.scope);
+  const request = { kind: "resume", scope: f.scope, requestId: "lookup-failed", expectedOwnerEpoch: snapshot.ownerEpoch, expectedRevision: snapshot.revision };
+  const runtime: HostControlRuntime = { ...f.runtime, observeManager: async () => { throw new Error("registry lookup failed"); } };
+  await expect(executeHostControl(request, runtime)).rejects.toThrow("registry lookup failed");
+  expect(await executeHostControl({ kind: "receipt", scope: f.scope, requestId: request.requestId }, runtime)).toBeNull();
+  expect(readOwnerControl(f.scope)).toEqual(snapshot);
 });
 test("archive and launch share the same exclusion lock and archived roots never spawn", async () => {
   const f = fixture();
@@ -274,7 +286,7 @@ for (const loss of ["fetch", "body"] as const) test(`live settings ${loss} loss 
   await executeHostControl({ ...f.create, scope }, f.runtime);
   const store = openStore({ path: join(scope.startupRoot, "staff.sqlite"), scope, owner: { id: "live-writer", managerGeneration: 1, leaseMs: 60000 }, now: f.runtime.now });
   const config = runtimeConfig(f);
-  const coordinator = openCoordinator({ store, config, now: f.runtime.now, herdr: { check: async () => { throw new Error("No native probes"); }, observe: async () => [], renameCrew: async () => {}, createCrew: async () => { throw new Error("No native layout"); }, split: async () => { throw new Error("No native layout"); }, launch: async () => { throw new Error("No native launch"); } } });
+  const coordinator = openCoordinator({ store, config, now: f.runtime.now, terminal: createFakeTerminal().runtime });
   const server = serveCoordinator({ coordinator, socketPath: config.socketPath });
   writeFileSync(join(scope.startupRoot, "runtime-config.json"), JSON.stringify(config), { mode: 0o600 });
   const snapshot = readOwnerControl(scope);
@@ -309,7 +321,7 @@ test("CLI serializes the original uncertain settings identity after a committed 
   await executeHostControl({ ...f.create, scope }, f.runtime);
   const store = openStore({ path: join(scope.startupRoot, "staff.sqlite"), scope, owner: { id: "cli-writer", managerGeneration: 1, leaseMs: 60000 }, now: Date.now });
   const config = runtimeConfig(f);
-  const coordinator = openCoordinator({ store, config, now: Date.now, herdr: { check: async () => {}, observe: async () => [], renameCrew: async () => {}, createCrew: async () => { throw new Error("No native layout"); }, split: async () => { throw new Error("No native layout"); }, launch: async () => { throw new Error("No native launch"); } } });
+  const coordinator = openCoordinator({ store, config, now: Date.now, terminal: createFakeTerminal().runtime });
   let writes = 0;
   const server = serveCoordinator({ coordinator: { ...coordinator, hostControl: async (request) => { const result = await coordinator.hostControl(request); writes++; return result; } }, socketPath: config.socketPath });
   writeFileSync(join(scope.startupRoot, "runtime-config.json"), JSON.stringify(config), { mode: 0o600 });
@@ -358,7 +370,7 @@ for (const field of ["boundRoot", "skillsHome"] as const) test(`live host projec
   await executeHostControl({ ...f.create, scope }, f.runtime);
   const store = openStore({ path: join(scope.startupRoot, "staff.sqlite"), scope, owner: { id: "long-path-owner", managerGeneration: 1, leaseMs: 60000 }, now: f.runtime.now });
   const config = runtimeConfig(f);
-  const coordinator = openCoordinator({ store, config, now: f.runtime.now, herdr: { check: async () => { throw new Error("No native probes"); }, observe: async () => [], renameCrew: async () => {}, createCrew: async () => { throw new Error("No native layout"); }, split: async () => { throw new Error("No native layout"); }, launch: async () => { throw new Error("No native launch"); } } });
+  const coordinator = openCoordinator({ store, config, now: f.runtime.now, terminal: createFakeTerminal().runtime });
   const server = serveCoordinator({ coordinator, socketPath: config.socketPath });
   writeFileSync(join(scope.startupRoot, "runtime-config.json"), JSON.stringify(config), { mode: 0o600 });
   try {
@@ -386,24 +398,25 @@ test("association command reads the owner socket and refuses offline state witho
   expect(readOwnerControl(scope)).toEqual(beforeOffline);
   const store = openStore({ path: join(scope.startupRoot, "staff.sqlite"), scope, owner: { id: "association-reader", managerGeneration: 1, leaseMs: 60000 }, now: f.runtime.now });
   const config = runtimeConfig(f);
-  const forbidden = async (): Promise<never> => { throw new Error("Association read cannot invoke native operations"); };
-  const coordinator = openCoordinator({ store, config, now: f.runtime.now, herdr: { check: forbidden, observe: forbidden, renameCrew: forbidden, createCrew: forbidden, split: forbidden, launch: forbidden } });
+  const fake = createFakeTerminal();
+  const coordinator = openCoordinator({ store, config, now: f.runtime.now, terminal: fake.runtime });
   const server = serveCoordinator({ coordinator, socketPath: config.socketPath });
   writeFileSync(join(scope.startupRoot, "runtime-config.json"), JSON.stringify(config), { mode: 0o600 });
   try {
     const before = readOwnerControl(scope);
     const result = await executeTypedHostControl(request, f.runtime);
-    expect(result).toMatchObject({ operation: "associations", result: { state: "observed", scope, ownerId: "association-reader", herdrSession: "fixture", rows: [{ employeeId: "manager", status: "unavailable", reason: "unprepared" }] } });
+    expect(result).toMatchObject({ operation: "associations", result: { state: "observed", scope, ownerId: "association-reader", terminal: "fake", rows: [{ employeeId: "manager", status: "unavailable", reason: "unprepared" }] } });
     expect(hostControlResponseSchema.safeParse(result).success).toBe(true);
     expect(JSON.stringify(result)).not.toMatch(/private-fixture|managerCredential|credentialDigest|bootId/);
     expect(readOwnerControl(scope)).toEqual(before);
     const source = { rolePath: "/fixture/jp-startup-role-manager/SKILL.md", roleRevision: "fixture-role", loopPath: "/fixture/jp-startup-loop/SKILL.md", loopRevision: "fixture-loop" };
-    store.prepareRuntime({ employeeId: "manager", generation: 1, launchId: "fixture-launch", credentialDigest: "private-fixture-digest", source, settings: store.roleSettings("manager"), paneId: "actual-fixture-pane", terminalId: "actual-fixture-terminal", tabId: null, nativeSession: config.managerFile, state: "ready", error: null, lastSeen: 1000, lastPoll: 1000, lastProgress: 1000, turnActive: false, stateSequence: null, observedState: null });
+    store.prepareRuntime({ employeeId: "manager", generation: 1, launchId: "fixture-launch", credentialDigest: "private-fixture-digest", source, settings: store.roleSettings("manager"), terminal: "fake", paneId: "actual-fixture-pane", nativeSession: config.managerFile, state: "ready", error: null, lastSeen: 1000, lastPoll: 1000, lastProgress: 1000, turnActive: false, stateSequence: null, observedState: null });
     store.bindEmployee({ manager: store.managerBinding, binding: { ...store.managerBinding, source, assignment: null } });
     store.admitRuntimeConnection({ startupRoot: scope.startupRoot, harness: "omp", ownerId: store.ownerId, ownerEpoch: store.ownerEpoch, employeeId: "manager", generation: 1, launchId: "fixture-launch", nativeSession: config.managerFile, agentSessionId: null, connectionEpoch: "private-fixture-connection" });
     const admitted = readOwnerControl(scope);
-    expect(await executeTypedHostControl(request, f.runtime)).toMatchObject({ operation: "associations", result: { rows: [{ status: "current", launchId: "fixture-launch", nativeSession: config.managerFile, terminalId: "actual-fixture-terminal" }] } });
+    expect(await executeTypedHostControl(request, f.runtime)).toMatchObject({ operation: "associations", result: { rows: [{ status: "current", launchId: "fixture-launch", nativeSession: config.managerFile, paneId: "actual-fixture-pane" }] } });
     expect(readOwnerControl(scope)).toEqual(admitted);
+    expect(fake.calls).toEqual([]);
     await expect(executeTypedHostControl({ ...request, scope: { ...scope, managerSession: "foreign" } }, f.runtime)).rejects.toThrow("binding differs");
   } finally { server.stop(true); store.close(); }
   const archived = fixture();

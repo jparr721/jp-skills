@@ -21,7 +21,6 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import { ompDirectories, ompProfileSchema } from "./src/boot";
-import { claudeIntegrationPath } from "./src/claude-launch";
 
 export class StartupInstallError extends Error {}
 const packageName = "@jp-skills/startup";
@@ -361,7 +360,6 @@ export function manageClaudeInstallation(options: ClaudeInstallOptions): Readonl
     return result;
   }
   requireClaudeVersion(options.claude, options.env);
-  claudeIntegrationPath(options.env);
   requireCheckoutSkills(realpathSync(join(source, "..", "..")), options.env.CLAUDE_CONFIG_DIR ?? join(options.home, ".claude"));
   const bun = spawnSync(options.bun, ["--version"], { env: options.env, encoding: "utf8" });
   if (bun.status !== 0 || !/^\d+\.\d+\.\d+/.test((bun.stdout ?? "").trim()))

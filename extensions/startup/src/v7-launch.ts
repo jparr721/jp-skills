@@ -6,20 +6,12 @@ import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { hostname } from "node:os";
 import { openStore, readOwnerControl } from "./store";
-import type { Environment } from "./employee-entry";
 import { encode, scopeSchema, type Scope } from "./contracts";
 import { savedRoleSettingsSchema, runtimePolicySchema, type SavedRoleSettings } from "./runtime-contracts";
 import { assertStartupPath, contains, ensureStartupRoot, ompProfileSchema, StartupBootError } from "./boot";
-import { createTernCommandRunner, createTernRuntime, ternParentPid } from "./tern-runtime";
+import { createTerminalRuntime, type TerminalRuntime } from "./terminal-runtime";
 export const managerProcessInstance = randomUUID();
 
-export function integrationPath(environment: Environment): string {
-  const path: string = realpathSync(z.string().startsWith("/").parse(environment.STARTUP_HERDR_OMP_EXTENSION));
-  const source: string = readFileSync(path, "utf8");
-  if (!/^\/\/ HERDR_INTEGRATION_ID=omp$/m.test(source) || !/^\/\/ HERDR_INTEGRATION_VERSION=[1-9]\d*$/m.test(source))
-    throw new StartupBootError("Startup requires the managed Herdr OMP integration headers; configure STARTUP_HERDR_OMP_EXTENSION with its canonical file");
-  return path;
-}
 const preparedManagerSchema = z.strictObject({ scope: scopeSchema, settings: savedRoleSettingsSchema });
 export function readPreparedManagerSettings(scope: Scope): SavedRoleSettings | null {
   const path: string = join(scope.startupRoot, "manager-launch.json");
@@ -54,7 +46,7 @@ export function prepareManagerLaunch(input: Readonly<{ scope: Scope; harness: "o
   } finally { store.close(); }
   } finally { closeSync(lock); unlinkSync(lockPath); }
 }
-const commonConfigShape = {
+const savedConfigShape = {
   name: z.string().regex(/^[a-zA-Z0-9_-]+$/),
   skillsHome: z.string().startsWith("/"), startupRoot: z.string().startsWith("/"), stateDirectory: z.string().startsWith("/"),
   boundRoot: z.string().startsWith("/"), skillsRoot: z.string().startsWith("/"),
@@ -62,28 +54,24 @@ const commonConfigShape = {
   managerSession: z.string().min(1), managerFile: z.string().startsWith("/"),
   managerPaneId: z.string().min(1), managerCredential: z.string().min(1),
 };
-const herdrConfigShape = {
-  ...commonConfigShape,
-  herdrSession: z.string().min(1), workspaceId: z.string().min(1),
-  herdrBinary: z.string().min(1), herdrIntegration: z.string().startsWith("/"),
-  ownerGeneration: z.number().int().nonnegative().safe(), policy: runtimePolicySchema,
+const ownerConfigShape = { ownerGeneration: z.number().int().nonnegative().safe(), policy: runtimePolicySchema };
+const configShape = {
+  ...savedConfigShape,
+  terminal: z.string().min(1), managerPid: z.number().int().positive().safe(), managerInstance: z.uuid(),
+  ...ownerConfigShape,
 };
-const ternConfigShape = {
-  ...commonConfigShape,
-  backend: z.literal("tern"), ternSession: z.string().min(1), ternWindow: z.string(),
-  ternBinary: z.string().min(1), ternSocket: z.string().startsWith("/"), managerPid: z.number().int().positive().safe(), managerInstance: z.uuid(),
-  ownerGeneration: z.number().int().nonnegative().safe(), policy: runtimePolicySchema,
-};
-const herdrOmpConfigSchema = z.strictObject(herdrConfigShape);
-const herdrClaudeConfigSchema = z.strictObject({ ...herdrConfigShape, harness: z.literal("claude") });
-const ternOmpConfigSchema = z.strictObject(ternConfigShape);
-const ternClaudeConfigSchema = z.strictObject({ ...ternConfigShape, harness: z.literal("claude") });
-export type RuntimeHostConfig = Readonly<z.infer<typeof herdrOmpConfigSchema> | z.infer<typeof herdrClaudeConfigSchema> | z.infer<typeof ternOmpConfigSchema> | z.infer<typeof ternClaudeConfigSchema>>;
+const ompConfigSchema = z.strictObject(configShape);
+const claudeConfigSchema = z.strictObject({ ...configShape, harness: z.literal("claude") });
+const olderConfigSchema = z.looseObject({ ...savedConfigShape, ...ownerConfigShape });
+export type RuntimeHostConfig = Readonly<z.infer<typeof ompConfigSchema> | z.infer<typeof claudeConfigSchema>>;
+export const olderRuntimeMessage = "This Startup root was saved by an older runtime. Boot a new Startup root.";
+export function savedByOlderRuntime(value: unknown): boolean {
+  return typeof value === "object" && value !== null && !("terminal" in value) && olderConfigSchema.safeParse(value).success;
+}
 export function parseRuntimeHostConfig(value: unknown): RuntimeHostConfig {
+  if (savedByOlderRuntime(value)) throw new RuntimeLaunchError(olderRuntimeMessage);
   const object = typeof value === "object" && value !== null ? value : {};
-  const claude = "harness" in object;
-  if ("backend" in object) return claude ? ternClaudeConfigSchema.parse(value) : ternOmpConfigSchema.parse(value);
-  return claude ? herdrClaudeConfigSchema.parse(value) : herdrOmpConfigSchema.parse(value);
+  return "harness" in object ? claudeConfigSchema.parse(value) : ompConfigSchema.parse(value);
 }
 export const intentSchema = z.discriminatedUnion("state", [
   z.strictObject({ state: z.literal("prepared"), startedAt: z.number().int().nonnegative() }),
@@ -149,7 +137,7 @@ async function health(socketPath: string): Promise<void> {
   }
   throw new RuntimeLaunchError(`Coordinator health deadline 10000ms exceeded: ${lastError instanceof Error ? lastError.message : String(lastError)}; inspect runtime.log and preserve launch intent before recovery`);
 }
-export async function launchRuntimeHost(input: RuntimeHostConfig, options?: Readonly<{ allowManagerRebind: boolean }>): Promise<RuntimeHostConfig> {
+export async function launchRuntimeHost(input: RuntimeHostConfig, options?: Readonly<{ allowManagerRebind: boolean; terminal?: TerminalRuntime }>): Promise<RuntimeHostConfig> {
   const proposed: RuntimeHostConfig = parseRuntimeHostConfig(input);
   validateRuntimePaths(proposed);
   mkdirSync(proposed.startupRoot, { recursive: true, mode: 0o700 });
@@ -181,8 +169,7 @@ export async function launchRuntimeHost(input: RuntimeHostConfig, options?: Read
       const { managerCredential: proposedCredential, ...requested } = proposed;
       void savedCredential; void proposedCredential;
       if (JSON.stringify(saved) !== JSON.stringify(requested)) {
-        if (!("backend" in config) || !("backend" in proposed) ||
-            JSON.stringify({ ...saved, managerPid: proposed.managerPid, managerInstance: proposed.managerInstance }) !== JSON.stringify(requested))
+        if (JSON.stringify({ ...saved, managerPid: proposed.managerPid, managerInstance: proposed.managerInstance }) !== JSON.stringify(requested))
           throw new RuntimeLaunchError("Saved runtime configuration belongs to another manager, profile, source root or terminal target; explicit recovery required");
         if (options?.allowManagerRebind !== true)
           throw new RuntimeLaunchError("Manager process changed; explicit rebind authorization is required");
@@ -197,9 +184,9 @@ export async function launchRuntimeHost(input: RuntimeHostConfig, options?: Read
         const control = readOwnerControl(scope);
         if (control.archived || control.leaseExpires > Date.now())
           throw new RuntimeLaunchError("Prior owner lease is live or archived; explicit recovery required");
-        const tern = createTernRuntime({ binary: config.ternBinary, window: config.ternWindow, sessionId: config.ternSession, run: createTernCommandRunner({ socket: config.ternSocket, timeoutMs: 35000 }), parentPid: ternParentPid });
-        if (!await tern.ownsProcess({ blockId: config.managerPaneId, pid: proposed.managerPid }))
-          throw new RuntimeLaunchError("New manager process is not verified in the saved Tern block");
+        const terminal = options?.terminal ?? createTerminalRuntime({ terminal: config.terminal, selfPaneId: config.managerPaneId });
+        if (!await terminal.ownsProcess({ paneId: config.managerPaneId, pid: proposed.managerPid }))
+          throw new RuntimeLaunchError("New manager process is not verified in the saved manager pane");
         if (processAlive(config.managerPid) || processAlive(intent.pid))
           throw new RuntimeLaunchError("Prior manager or coordinator process became live during rebind");
         const current = readOwnerControl(scope);

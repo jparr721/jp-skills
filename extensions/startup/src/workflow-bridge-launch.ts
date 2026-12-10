@@ -1,30 +1,39 @@
 import { basename, isAbsolute } from "node:path";
-import type { HerdrRuntime } from "./herdr-runtime";
-import type { TernRuntime } from "./tern-runtime";
+import { TerminalRuntimeError, type PaneRef, type TerminalRuntime } from "./terminal-runtime";
 import { observeWorkflowBinding, type WorkflowNativeBinding } from "./workflow-bridge-native";
 import type { WorkflowBridge } from "./workflow-bridge";
-type Common = Readonly<{ launchKey: string; scopeId: string; cwd: string; env?: Readonly<Record<string, string>> }>;
-export type WorkflowLaunchRequest = Common & (
-  | Readonly<{ kind: "tern"; runtime: Pick<TernRuntime, "split" | "process" | "ownsProcess">; parentBlockId: string; argv: readonly string[] }>
-  | Readonly<{ kind: "herdr"; runtime: Pick<HerdrRuntime, "split" | "launch" | "observe">; parentPaneId: string; name: string; harness: "omp" | "claude"; args: readonly string[] }>
-);
-export type WorkflowLaunchReceipt =
-  | Readonly<{ kind: "tern"; launchKey: string; scopeId: string; sessionId: string; tabId: string; blockId: string; pid: number }>
-  | Readonly<{ kind: "herdr"; launchKey: string; scopeId: string; workspaceId: string; tabId: string; paneId: string; terminalId: string; nativeSession: string }>;
+export type WorkflowLaunchRequest = Readonly<{
+  launchKey: string;
+  scopeId: string;
+  cwd: string;
+  env?: Readonly<Record<string, string>>;
+  runtime: Pick<TerminalRuntime, "terminal" | "spawn" | "process" | "ownsProcess" | "commandProcess">;
+  argv: readonly string[];
+  near?: string | undefined;
+  label?: string | undefined;
+}>;
+export type WorkflowLaunchReceipt = Readonly<{ launchKey: string; scopeId: string; terminal: string; paneId: string; pid: number }>;
 
 /** An attempted native effect must be reconciled by the owner; never retry it blindly. */
 export class WorkflowLaunchUncertainError extends Error {
-  constructor(readonly launchKey: string, readonly location: Readonly<Record<string, string>> | null, cause: unknown) {
+  constructor(readonly launchKey: string, readonly location: PaneRef | null, cause: unknown) {
     super(`Workflow launch ${launchKey} may have started; reconcile before retrying: ${cause instanceof Error ? cause.message : String(cause)}`);
     this.name = "WorkflowLaunchUncertainError";
   }
 }
+/** The registry proved that no pane started. The launch key stays consumed. */
+export class WorkflowLaunchFailedError extends Error {
+  constructor(readonly launchKey: string, cause: TerminalRuntimeError) {
+    super(`Workflow launch ${launchKey} failed and started no pane: ${cause.message}`);
+    this.name = "WorkflowLaunchFailedError";
+  }
+}
 
-async function beforeIdentityDeadline<T>(operation: () => Promise<T>, deadline: number): Promise<T> {
+async function beforeIdentityDeadline<T>(operation: () => Promise<T>, deadline: number, unavailable = "Launched process identity is unavailable"): Promise<T> {
   const remaining = deadline - performance.now();
-  if (remaining <= 0) throw new Error("Launched Tern process identity is unavailable");
+  if (remaining <= 0) throw new Error(unavailable);
   const timeout = Promise.withResolvers<never>();
-  const timer = setTimeout(() => timeout.reject(new Error("Launched Tern process identity is unavailable")), remaining);
+  const timer = setTimeout(() => timeout.reject(new Error(unavailable)), remaining);
   try {
     return await Promise.race([operation(), timeout.promise]);
   } finally {
@@ -32,51 +41,52 @@ async function beforeIdentityDeadline<T>(operation: () => Promise<T>, deadline: 
   }
 }
 
-/** Owner-only. launchKey is permanently consumed before the first backend effect. */
+/** Owner-only. launchKey is permanently consumed before the first terminal effect. */
 export function createWorkflowBridgeLauncher(input: Readonly<{ bridge: Pick<WorkflowBridge, "prepareRunManifest">; identityTimeoutMs?: number }>): Readonly<{ launch(request: WorkflowLaunchRequest): Promise<WorkflowLaunchReceipt> }> {
   const attempted = new Set<string>();
-  if (!Number.isFinite(input.identityTimeoutMs ?? 10000) || (input.identityTimeoutMs ?? 10000) <= 0) throw new Error("Invalid Tern identity timeout");
+  if (!Number.isFinite(input.identityTimeoutMs ?? 10000) || (input.identityTimeoutMs ?? 10000) <= 0) throw new Error("Invalid launch identity timeout");
   return { launch: async (request) => {
     if (!request.launchKey.trim() || !request.scopeId.trim() || !isAbsolute(request.cwd)) throw new Error("Invalid workflow launch request");
     if (attempted.has(request.launchKey)) throw new Error("Workflow launch key already attempted; reconcile before retrying");
-    if (request.kind === "tern" && (!request.argv.length || !request.argv[0] || request.argv.some((arg) => arg.includes("\0")))) throw new Error("Invalid Tern launch command");
+    const command = request.argv[0];
+    if (!command || request.argv.some((arg) => arg.includes("\0"))) throw new Error("Invalid workflow launch command");
     const environment = Object.entries(request.env ?? {});
     if (environment.some(([key, value]) => !/^[A-Za-z_][A-Za-z0-9_]*$/.test(key) || key === "JP_WORKFLOW_INHERITED_MANIFEST" || value.includes("\0"))) throw new Error("Invalid workflow launch environment");
     const prepared = input.bridge.prepareRunManifest({ scopeId: request.scopeId });
     attempted.add(request.launchKey);
-    let location: Readonly<Record<string, string>> | null = null;
+    let location: PaneRef | null = null;
     try {
-      if (request.kind === "tern") {
-        const created = await request.runtime.split({ blockId: request.parentBlockId, cwd: request.cwd, argv: ["exec", "/usr/bin/env", `JP_WORKFLOW_INHERITED_MANIFEST=${prepared.path}`, ...environment.map(([key, value]) => `${key}=${value}`), ...request.argv] });
-        location = { sessionId: created.sessionId, tabId: created.tabId, blockId: created.blockId };
-        const expected = basename(request.argv[0] ?? "");
-        const deadline = performance.now() + (input.identityTimeoutMs ?? 10000);
-        let pid: number | null = null;
-        while (pid === null) {
-          const process = await beforeIdentityDeadline(() => request.runtime.process({ blockId: created.blockId }), deadline);
-          const candidates = [process.foreground, process.child].filter((entry) => entry !== null).filter((entry) => basename(entry.name) === expected || basename(entry.argv[0] ?? "") === expected);
-          const pids = new Set(candidates.map((entry) => entry.pid));
-          if (pids.size > 1) throw new Error("Launched Tern process identity is ambiguous");
-          const candidate = candidates[0];
-          if (candidate) { pid = candidate.pid; break; }
-          const remaining = deadline - performance.now();
-          if (remaining <= 0) throw new Error("Launched Tern process identity is unavailable");
-          await Bun.sleep(Math.min(50, remaining));
-        }
-        const binding: WorkflowNativeBinding = { kind: "tern", runtime: request.runtime, blockId: created.blockId, pid };
-        if (!await beforeIdentityDeadline(() => observeWorkflowBinding(binding), deadline)) throw new Error("Tern process does not belong to the newly created block");
-        prepared.publish(binding);
-        return { kind: "tern", launchKey: request.launchKey, scopeId: request.scopeId, ...created, pid };
+      let created: PaneRef;
+      try {
+        // The registry keeps every key it has seen, so the scope keeps equal launch keys of other roots and sessions apart.
+        created = await request.runtime.spawn({ key: `${request.scopeId}/${request.launchKey}`, argv: request.argv, cwd: request.cwd, env: { ...request.env, JP_WORKFLOW_INHERITED_MANIFEST: prepared.path }, near: request.near, label: request.label });
+      } catch (error: unknown) {
+        if (error instanceof TerminalRuntimeError && !error.uncertain) throw new WorkflowLaunchFailedError(request.launchKey, error);
+        throw error;
       }
-      const paneId = await request.runtime.split({ paneId: request.parentPaneId, cwd: request.cwd, env: { ...request.env, JP_WORKFLOW_INHERITED_MANIFEST: prepared.path } });
-      location = { paneId };
-      const started = await request.runtime.launch({ paneId, harness: request.harness, name: request.name, args: request.args });
-      location = { workspaceId: started.workspaceId, tabId: started.tabId, paneId: started.paneId, terminalId: started.terminalId };
-      if (!started.nativeSession || started.paneId !== paneId || started.harness !== request.harness) throw new Error("Herdr launch lacks a pinned native session");
-      const binding: WorkflowNativeBinding = { kind: "herdr", runtime: request.runtime, workspaceId: started.workspaceId, tabId: started.tabId, paneId, terminalId: started.terminalId, nativeSession: started.nativeSession, harness: request.harness };
-      if (!await observeWorkflowBinding(binding)) throw new Error("Herdr session does not match the newly created pane");
+      location = { terminal: created.terminal, paneId: created.paneId };
+      if (created.terminal !== request.runtime.terminal) throw new Error("Launched pane belongs to another terminal");
+      const deadline = performance.now() + (input.identityTimeoutMs ?? 10000);
+      let pid: number | null = null;
+      let unavailable = "Launched process identity is unavailable";
+      while (pid === null) {
+        const current = await beforeIdentityDeadline(() => request.runtime.process({ paneId: created.paneId }), deadline, unavailable);
+        if (current.state === "absent") throw new Error("Launched pane is absent");
+        if (current.pid !== null) {
+          const panePid = current.pid;
+          pid = await beforeIdentityDeadline(() => request.runtime.commandProcess({ pid: panePid, command }), deadline, unavailable);
+          if (pid !== null) break;
+          unavailable = `Launched process identity is unavailable: pane ${created.paneId} runs no ${basename(command)} process`;
+        }
+        await Bun.sleep(Math.min(50, Math.max(0, deadline - performance.now())));
+      }
+      const binding: WorkflowNativeBinding = { runtime: request.runtime, terminal: created.terminal, paneId: created.paneId, pid };
+      if (!await beforeIdentityDeadline(() => observeWorkflowBinding(binding), deadline)) throw new Error("Launched process does not belong to the new pane");
       prepared.publish(binding);
-      return { kind: "herdr", launchKey: request.launchKey, scopeId: request.scopeId, workspaceId: started.workspaceId, tabId: started.tabId, paneId, terminalId: started.terminalId, nativeSession: started.nativeSession };
-    } catch (error: unknown) { throw new WorkflowLaunchUncertainError(request.launchKey, location, error); }
+      return { launchKey: request.launchKey, scopeId: request.scopeId, terminal: created.terminal, paneId: created.paneId, pid };
+    } catch (error: unknown) {
+      if (error instanceof WorkflowLaunchFailedError) throw error;
+      throw new WorkflowLaunchUncertainError(request.launchKey, location, error);
+    }
   } };
 }

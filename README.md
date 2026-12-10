@@ -17,11 +17,13 @@ A portable collection of agent skills. Each skill lives in its own directory wit
 | Skill | Use it when | Effect |
 |-------|-------------|--------|
 | [`jp-pipeline`](skills/jp-pipeline/SKILL.md) | A single unit of work — Linear ticket, bug fix, feature — driven from idea to merged PR: design deliberation, parallel implementation, PR, at most two review rounds, stopping on first approval, merge on green CI. Commits early and often; stacks when the caller passes a parent base. | Changes code, merges PR |
-| [`jp-dark-factory`](skills/jp-dark-factory/SKILL.md) | A fixed Linear epic driven to merged-on-main autonomously — a swarm of implement/review/fix agents plus background QA under a context firewall. Dependent tickets stack as `--base` chains; merges proceed bottom-up with child retarget. Workers can run in Herdr or Tern panes, or in-process without either terminal. Startup is optional; `STARTUP_MODE=off` runs independently. At most three review rounds per change, including inherited rounds. | Changes code, can merge to `main` |
+| [`jp-dark-factory`](skills/jp-dark-factory/SKILL.md) | A fixed Linear epic driven to merged-on-main autonomously — a swarm of implement/review/fix agents plus background QA under a context firewall. Dependent tickets stack as `--base` chains; merges proceed bottom-up with child retarget. Workers can run in panes of a terminal registered in `jp-workers`, or in-process without a terminal. Startup is optional; `STARTUP_MODE=off` runs independently. At most three review rounds per change, including inherited rounds. | Changes code, can merge to `main` |
 | [`jp-startup`](skills/jp-startup/SKILL.md) | A persistent queue with one manager, an on-demand PA for questions, and independent pipeline or hotfix runs. | Schedules work, tracks outcomes and preserves review budgets |
 | [`jp-hotfix`](skills/jp-hotfix/SKILL.md) | A scoped bug fix through a ready PR, CI, merge and verification, with at most one light review. | Changes code and merges by default |
 | [`jp-quickfix`](skills/jp-quickfix/SKILL.md) | A small fix shipped quickly with minimal coordination and CI. | Changes code and merges by default |
 | [`jp-ohfuck`](skills/jp-ohfuck/SKILL.md) | Hammer a fix through right where you are — hotfix rigor (confirm, spread, one light review, verify, simplify) with no worktree, no branch switch and no PR. Asks only when blocked; commits in place, including unclear pre-existing changes. | Changes code and commits on the current branch |
+| [`jp-workers`](skills/jp-workers/SKILL.md) | Start, watch, message or close worker agents in other terminal panes. One script, `scripts/workers.py`, keeps a registry of terminals and agents and names no terminal tool. Startup and `jp-dark-factory` use this registry for panes. | Opens and closes terminal panes |
+| [`jp-project`](skills/jp-project/SKILL.md) | A named project that lasts across sessions, with standing instructions, knowledge, a task ledger and a log. Each task runs in a worker agent that `jp-workers` starts. | Starts worker agents and records project state |
 
 Review budgets are per change and inherited across nested workflows: `jp-hotfix` allows at most one round, `jp-pipeline` at most two, and `jp-dark-factory` at most three; the stricter inherited or nested cap applies. Stop on the first APPROVE. A round is a completed review with a verdict, not an individual review angle or debate. Startup schedules pipeline or hotfix runs with their respective limits.
 
@@ -91,7 +93,7 @@ Startup procedures:
 
 ## Versioning
 
-`VERSION` at the repo root is the version source of truth (10.0.0). `CHANGELOG.md` records every release; v1.0.0 logs the breaking changes. Consumers pin trust to released versions, not `main`.
+`VERSION` at the repo root is the version source of truth (11.0.0). `CHANGELOG.md` records every release; v1.0.0 logs the breaking changes. Consumers pin trust to released versions, not `main`.
 
 ## Stable home
 
@@ -123,7 +125,10 @@ Most skills are self-contained. External/runtime requirements:
 | `jp-pipeline` | `jp-pr-review-toolkit` and `jp-code-simplifier` (this repo, linked), the `superpowers` plugin for `brainstorming` and `writing-plans` (`claude plugin install superpowers@claude-plugins-official`), `gh`, and an available Linear integration when the input is a ticket. |
 | `jp-dark-factory` | Linear MCP, `gh`, and a worktree or VM pool. |
 | `jp-server-maintenance` / configured storage cleanup | Python 3.10+, git and authenticated `gh`; a user-selected private storage repository. |
-| `jp-dark-factory` (optional panes) | Herdr or Tern; otherwise uses in-process fan-out. Tern's launch recipe uses `omp`. |
+| `jp-dark-factory` (optional panes) | A terminal registered in `jp-workers`; otherwise uses in-process fan-out. |
+| `jp-workers` | Python 3.11 or newer as `python3`. |
+| `jp-project` | `jp-workers` and a terminal registered in it. |
+| Startup | Bun, Python 3.11 or newer as `python3`, and a terminal registered in `jp-workers`. See the [Startup instructions](extensions/startup/README.md). |
 
 ## Install
 
@@ -224,8 +229,8 @@ New skills use a `jp-` name and directory and follow the same shape: one directo
 
 Skill instructions are written as generic actions. Each harness maps actions such as dispatching agents, asking the user, reading files, searching files, editing files, and running commands to its native tools.
 
-Pane orchestration is optional for ordinary skills. `jp-dark-factory` supports Herdr, Tern or in-process fan-out; only the principal controls panes created by its run. Startup has separate runtime admission requirements described below.
+Pane orchestration is optional for ordinary skills. `jp-dark-factory` supports a terminal registered in `jp-workers` or in-process fan-out; only the principal controls panes created by its run. Startup has separate runtime admission requirements described below.
 
-Startup uses one manager and coordinator, an on-demand PA for questions, and independent pipeline or hotfix runs. It requires Bun, the companion, a supported manager harness and pane backend, and an OMP worker. Linking skills alone does not install the runtime. See [install, boot, migration and tool contracts](extensions/startup/README.md). Existing nonterminal work requires reconciliation with its original owner; the separate-root importer preserves and quarantines it. Earlier [live acceptance evidence](docs/startup-v7/acceptance.md) describes the historical crew runtime, not the new manager-led path.
+Startup uses one manager and coordinator, an on-demand PA for questions, and independent pipeline or hotfix runs. It requires Bun, Python 3.11 or newer, the companion, a supported manager harness, a terminal registered in `jp-workers`, and an OMP worker. Linking skills alone does not install the runtime. See [install, boot, migration and tool contracts](extensions/startup/README.md). Existing nonterminal work requires reconciliation with its original owner; the separate-root importer preserves and quarantines it. Earlier [live acceptance evidence](docs/startup-v7/acceptance.md) describes the historical crew runtime, not the new manager-led path.
 
 Oh My Pi surfaces linked skills as namespaced slash commands: type `/skill:` (e.g. `/skill:jp-pipeline`), not `/<skill-name>`. Restart `omp` after linking so startup discovery picks them up.

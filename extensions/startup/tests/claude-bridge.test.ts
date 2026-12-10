@@ -11,6 +11,7 @@ import { ClaudeBridgeSocketError, exchangeBridge, startupRoot, waiterSocketPath 
 import { jsonSchema, type Json } from "../src/contracts";
 import { openStore } from "../src/store";
 import { validateRoleSettings, loadProfile, profileText } from "../src/profiles";
+import { fakeWorkersState, fakeWorkersStateVariable, type FakeWorkersState } from "./support/fake-workers-cli";
 
 const cleanup: (() => void | Promise<void>)[] = [];
 afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
@@ -25,6 +26,14 @@ async function until(predicate: () => boolean, ms: number): Promise<void> {
     if (Date.now() > deadline) throw new Error(`Condition not met within ${ms}ms`);
     await Bun.sleep(20);
   }
+}
+const fakeWorkersCli: string = resolve(import.meta.dir, "support/fake-workers-cli.ts");
+function fakeWorkers(bin: string, state: Partial<FakeWorkersState>): Readonly<Record<string, string>> {
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "python3"), `#!/bin/sh\nshift\nexec '${process.execPath}' '${fakeWorkersCli}' "$@"\n`, { mode: 0o700 });
+  const path: string = join(bin, "workers-state.json");
+  writeFileSync(path, JSON.stringify(fakeWorkersState(state)), { mode: 0o600 });
+  return { [fakeWorkersStateVariable]: path };
 }
 function shortRoot(): string {
   const root: string = realpathSync(mkdtempSync("/tmp/cb-"));
@@ -91,7 +100,7 @@ function bridgeFixture(mode: "employee" | "manager") {
     if (selection === null) throw new Error("Missing manager Startup selection");
     persistBinding(selection);
   }
-  const environment: Record<string, string> = { ...z.record(z.string(), z.string()).parse(JSON.parse(JSON.stringify(process.env))), CLAUDE_CODE_SESSION_ID: sessionId, JP_SKILLS_HOME: home, STARTUP_ROOT: startupRootPath, CLAUDE_CONFIG_DIR: startupRootPath, STARTUP_NAME: "acme", XDG_CONFIG_HOME: configHome, HERDR_PANE_ID: "w1:p3", STARTUP_SKILLS_ROOT: skillsRoot, ...(mode === "employee" ? { STARTUP_V7_MANIFEST: manifest } : {}) };
+  const environment: Record<string, string> = { ...z.record(z.string(), z.string()).parse(JSON.parse(JSON.stringify(process.env))), CLAUDE_CODE_SESSION_ID: sessionId, JP_SKILLS_HOME: home, STARTUP_ROOT: startupRootPath, CLAUDE_CONFIG_DIR: startupRootPath, STARTUP_NAME: "acme", XDG_CONFIG_HOME: configHome, ...fakeWorkers(join(root, "bin"), { self: "p3" }), PATH: `${join(root, "bin")}:${process.env.PATH ?? ""}`, STARTUP_SKILLS_ROOT: skillsRoot, ...(mode === "employee" ? { STARTUP_V7_MANIFEST: manifest } : {}) };
   if (mode === "manager") delete environment.STARTUP_V7_MANIFEST;
   const child = Bun.spawn([process.execPath, bridgePath], { cwd: repo, env: environment, stdin: "pipe", stdout: "pipe", stderr: "pipe" });
   cleanup.push(() => { child.kill(); });
@@ -189,7 +198,7 @@ test("the stdio bridge completes the Claude Code 2.1.302 handshake and serves St
   }
   expect(listed.tools.find((tool) => tool.name === "startup_image")?.inputSchema).toEqual({ type: "object", properties: { inputId: { type: "string" }, index: { type: "number" } }, required: ["inputId", "index"], additionalProperties: false });
   const prompt = await f.rpc({ id: 2, method: "tools/call", params: { name: "hook", arguments: { sessionId, event: "UserPromptSubmit", prompt: "inspect the screenshot", promptId: "p1", transcript: f.transcript } } });
-  expect(f.admissions).toEqual([expect.objectContaining({ nativeSession: sessionId, paneId: "w1:p3" })]);
+  expect(f.admissions).toEqual([expect.objectContaining({ nativeSession: sessionId, paneId: "p3", pid: expect.any(Number) })]);
   expect(hookText(prompt)).toEqual({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "BRIDGE STATE" } });
   expect(await f.rpc({ id: 3, method: "tools/call", params: { name: "startup_image", arguments: { inputId: "input-1", index: 0 } } })).toEqual({ content: [{ type: "image", data: "aW1hZ2U=", mimeType: "image/png" }], isError: false });
   const wrong = z.object({ isError: z.literal(true), content: z.tuple([z.object({ text: z.string() })]) }).parse(await f.rpc({ id: 4, method: "tools/call", params: { name: "startup_image", arguments: { inputId: "input-1" } } }));
@@ -329,24 +338,18 @@ function managerFixture() {
   const claudeJson: string = join(startupRoot, ".claude.json");
   writeFileSync(claudeJson, JSON.stringify({ projects: { [root]: { hasTrustDialogAccepted: true } } }));
   chmodSync(claudeJson, 0o600);
-  const hookDirectory = join(startupRoot, "hooks");
-  mkdirSync(hookDirectory, { mode: 0o700 });
-  const hook = join(hookDirectory, "herdr-agent-state.sh");
-  writeFileSync(hook, "#!/bin/sh\n# HERDR_INTEGRATION_ID=claude\n# HERDR_INTEGRATION_VERSION=11\nset -eu\n", { mode: 0o600 });
-  const hookSettings = { hooks: { SessionStart: [{ hooks: [{ type: "command", command: hook }] }] } };
-  writeFileSync(join(startupRoot, "settings.json"), JSON.stringify(hookSettings), { mode: 0o600 });
   const selection = bootSelection({ cwd: repo, skillsHome: home, startupRoot, skillsRoot, host: hostname(), managerSession: sessionId, command: parseBootCommand("new acme"), explicitName: null, executionLimit: null });
   if (selection === null) throw new Error("Missing fixture Startup selection");
   persistBinding(selection);
-  const environment: Record<string, string> = { HERDR_ENV: "1", HERDR_PANE_ID: "w1:p1", STARTUP_NAME: "acme", STARTUP_ROOT: startupRoot, JP_SKILLS_HOME: home, CLAUDE_CONFIG_DIR: startupRoot, XDG_CONFIG_HOME: configHome };
+  const environment: Record<string, string> = { STARTUP_NAME: "acme", STARTUP_ROOT: startupRoot, JP_SKILLS_HOME: home, CLAUDE_CONFIG_DIR: startupRoot, XDG_CONFIG_HOME: configHome };
   const config = {
     name: "acme", skillsHome: home, startupRoot, stateDirectory: startupRoot, boundRoot: repo, skillsRoot, socketPath: join(startupRoot, "runtime.sock"), profile: "default",
-    managerSession: sessionId, managerFile: join(root, "manager.jsonl"), managerPaneId: "w1:p1", managerCredential: "private-credential",
-    herdrSession: "fixture", workspaceId: "w1", herdrBinary: "herdr", herdrIntegration: "/fixture/herdr-agent-state.sh", ownerGeneration: 1,
+    managerSession: sessionId, managerFile: join(root, "manager.jsonl"), managerPaneId: "p1", managerCredential: "private-credential",
+    terminal: "fake", managerPid: 4242, managerInstance: "1d6a7c55-3f0e-4b8e-9b55-0b6f9c2a7e10", ownerGeneration: 1,
     policy: { tickMs: 1000, paCadenceMs: 60000, progressDeadlineMs: 300000, connectionDeadlineMs: 30000, executionLimit: 4 },
   };
   const save = (value: Json): void => { writeFileSync(join(startupRoot, "runtime-config.json"), JSON.stringify(value), { mode: 0o600 }); };
-  const input = { environment, cwd: repo, skillsHome: home, startupRoot, skillsRoot, bun: "/opt/bun" };
+  const input = { environment, pane: { terminal: "fake", paneId: "p1" }, cwd: repo, skillsHome: home, startupRoot, skillsRoot, bun: "/opt/bun" };
   return { root, home, startupRoot, repo, skillsRoot, claudeJson, config, save, input };
 }
 
@@ -370,19 +373,32 @@ test("startup-claude resumes only a saved Claude manager in its own pane", () =>
   const f = managerFixture();
   f.save({ ...f.config, harness: "claude" });
   expect(managerLaunch(f.input).slice(0, 2)).toEqual(["--resume", sessionId]);
-  expect(() => managerLaunch({ ...f.input, environment: { ...f.input.environment, HERDR_PANE_ID: "w1:p9" } })).toThrow("belongs to Herdr pane w1:p1");
+  expect(() => managerLaunch({ ...f.input, pane: { terminal: "fake", paneId: "p9" } })).toThrow("belongs to fake pane p1");
+  expect(() => managerLaunch({ ...f.input, pane: { terminal: "other", paneId: "p1" } })).toThrow("belongs to fake pane p1");
   f.save(f.config);
   expect(() => managerLaunch(f.input)).toThrow("is bound to OMP");
 });
 
-test.each([
-  ["outside Herdr", { HERDR_ENV: "0" }, "inside a Herdr pane"],
-  ["untrusted root", {}, "has not accepted workspace trust"],
-] as const)("startup-claude refuses to launch %s", (_name, environment, message) => {
+test("startup-claude refuses to launch in an untrusted root", () => {
   const f = managerFixture();
-  if (message.includes("trust")) writeFileSync(f.claudeJson, JSON.stringify({ projects: { "/elsewhere": { hasTrustDialogAccepted: true } } }));
-  expect(() => managerLaunch({ ...f.input, environment: { ...f.input.environment, ...environment } })).toThrow(StartupBootError);
-  expect(() => managerLaunch({ ...f.input, environment: { ...f.input.environment, ...environment } })).toThrow(message);
+  writeFileSync(f.claudeJson, JSON.stringify({ projects: { "/elsewhere": { hasTrustDialogAccepted: true } } }));
+  expect(() => managerLaunch(f.input)).toThrow(StartupBootError);
+  expect(() => managerLaunch(f.input)).toThrow("has not accepted workspace trust");
+  expect(existsSync(join(f.startupRoot, "startup", "claude"))).toBe(false);
+});
+
+test("startup-claude refuses to launch outside a registered terminal pane", async () => {
+  const f = managerFixture();
+  const bin: string = join(f.root, "bin");
+  const child = Bun.spawn([process.execPath, resolve(import.meta.dir, "../claude-manager.ts")], {
+    cwd: f.repo,
+    env: { ...f.input.environment, ...fakeWorkers(bin, { terminal: null }), STARTUP_SKILLS_ROOT: f.skillsRoot, PATH: bin },
+    stdout: "pipe", stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);
+  expect(exitCode).toBe(1);
+  expect(stdout).toBe("");
+  expect(stderr).toContain("No registered terminal matches this session");
   expect(existsSync(join(f.startupRoot, "startup", "claude"))).toBe(false);
 });
 
@@ -404,15 +420,6 @@ test("native clear identity revokes an already admitted MCP bridge", async () =>
   expect(await f.rpc({ id: 3, method: "tools/call", params: { name: "startup_claim", arguments: { itemId: "q" } } })).toMatchObject({ isError: true });
   expect(f.commands).toHaveLength(count);
   expect(f.admissions).toHaveLength(1);
-});
-
-test("Claude entry resolves the OMP child integration independently of its own hook", () => {
-  const root = shortRoot();
-  const extension = join(root, "herdr.ts");
-  writeFileSync(extension, "// HERDR_INTEGRATION_ID=omp\n// HERDR_INTEGRATION_VERSION=1\n");
-  const env = { STARTUP_HERDR_OMP_EXTENSION: extension, CLAUDE_CONFIG_DIR: root };
-  const entry = claudeEntryConfig(env, sessionId, () => null);
-  expect(entry.integration(env)).toBe(extension);
 });
 
 test("new Claude manager consumes saved model and effort once while resume preserves native settings", () => {
@@ -441,12 +448,12 @@ test.each([undefined, "", "relative-config"])("native entry uses execution-user 
 test.each(["/", "/.", "/unused/.."])("startup-claude wrapper passes the selected canonical root to its child for %s", async (suffix) => {
   const f = managerFixture();
   const bin: string = join(f.root, "bin");
-  mkdirSync(bin);
+  const workers = fakeWorkers(bin, { self: "p1" });
   const executable: string = join(bin, "claude");
   writeFileSync(executable, `#!${process.execPath}\nprocess.stdout.write(JSON.stringify({ startupRoot: process.env.STARTUP_ROOT, claudeConfigDir: process.env.CLAUDE_CONFIG_DIR, args: process.argv.slice(2) }));\n`, { mode: 0o700 });
   const child = Bun.spawn([process.execPath, resolve(import.meta.dir, "../claude-manager.ts")], {
     cwd: f.repo,
-    env: { ...f.input.environment, STARTUP_ROOT: f.startupRoot + suffix, STARTUP_SKILLS_ROOT: f.skillsRoot, PATH: bin },
+    env: { ...f.input.environment, ...workers, STARTUP_ROOT: f.startupRoot + suffix, STARTUP_SKILLS_ROOT: f.skillsRoot, PATH: bin },
     stdout: "pipe", stderr: "pipe",
   });
   const [stdout, stderr, exitCode] = await Promise.all([new Response(child.stdout).text(), new Response(child.stderr).text(), child.exited]);

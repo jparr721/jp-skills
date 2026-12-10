@@ -108,7 +108,7 @@ export default function guardProbe(pi: ExtensionAPI): void {
         if (!root?.session?.extensionRunner) throw new Error("Native root runner unavailable");
         record({ kind: "root", version: pi.pi.VERSION, actor: ctx.agent, sessionId: ctx.sessionManager.getSessionId(), sessionFile: ctx.sessionManager.getSessionFile(), abortAvailable: typeof ctx.abort === "function" });
         const module: typeof import("../src/employee-client") = await import(env("STARTUP_GUARD_MODULE"));
-        bridge = module.installEmployeeBridge(pi, { client, ctx, intervalMs: 60000, instructions: projection });
+        bridge = module.installEmployeeBridge(pi, { client, ctx, intervalMs: 60000, instructions: projection, lifecycle: { paneId: "probe", file: ctx.sessionManager.getSessionFile() } });
         try { await root.session.prompt("Run the isolated V7 guard fixture."); }
         catch (error: unknown) { record({ kind: "prompt_error", error: error instanceof Error ? error.message : String(error) }); }
         record({ kind: "prompt_settled", beginCount, providerCount, rootProviderCount });

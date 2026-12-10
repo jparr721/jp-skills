@@ -23,7 +23,7 @@ This is a procedural gate when the skill is loaded, not a runtime guard, tracker
 
 Use the user's selected tracker connection, if specified. Otherwise discover available connected Linear integrations in the current environment (including mounted tools and available CLI integrations), inspect their operation schemas and select one that can access the intended workspace; Composio is an option, not a prerequisite. Respect an explicitly selected provider and report its access failure rather than silently switching. Confirm workspace/project/team and read/write access using the selected integration; discover pagination, revision/conflict protection and actual workflow states rather than inventing API fields or status names. If no usable connection exists, report the missing connection/access and preserve an authorized local draft. Never read credential files or paste secrets into tasks.
 
-Pane orchestration is optional: use an available, authorized environment integration such as Tern only when this work actually requires it, consulting its installed documentation for its supported commands. Otherwise work in-process; do not require Herdr or any particular pane manager.
+Pane orchestration is optional: use an available, authorized environment integration such as a registered terminal only when this work requires it, consulting its installed documentation for its supported commands. Otherwise work in-process; do not require any particular registered terminal or pane manager.
 
 ## Optional private ledger synchronization
 

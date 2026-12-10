@@ -75,7 +75,7 @@ export const ompSessionSettingsReportSchema = z.discriminatedUnion("status", [
 ]);
 export const settingsSampleSchema = z.strictObject({ sequence: z.number().int().positive().safe(), report: ompSessionSettingsReportSchema });
 export const nativeRootSchema = z.strictObject({
-  backend: z.literal("tern"), paneId: idSchema, pid: z.number().int().positive().safe(),
+  paneId: idSchema, pid: z.number().int().positive().safe(),
   sessionId: idSchema, sequence: z.number().int().positive().safe(),
   phase: z.enum(["working", "idle"]), pendingMessages: z.boolean(),
 });
@@ -83,7 +83,7 @@ export type NativeRoot = z.infer<typeof nativeRootSchema>;
 export const coordinatorPollSchema = z.strictObject({
   sequence: z.number().int().positive().safe().optional(),
   report: ompSessionSettingsReportSchema.optional(),
-  nativeRoot: nativeRootSchema.optional(),
+  nativeRoot: nativeRootSchema,
 }).refine((value) => (value.sequence === undefined) === (value.report === undefined));
 export type OmpSessionSettingsReport = z.infer<typeof ompSessionSettingsReportSchema>;
 
@@ -145,9 +145,8 @@ export const runtimeBindingSchema = z.strictObject({
   credentialDigest: idSchema,
   source: sourceSchema,
   settings: savedRoleSettingsSchema,
+  terminal: idSchema.nullable(),
   paneId: idSchema.nullable(),
-  terminalId: idSchema.nullable(),
-  tabId: idSchema.nullable(),
   nativeSession: idSchema.nullable(),
   state: runtimeStateSchema,
   error: z.string().nullable(),
@@ -157,7 +156,7 @@ export const runtimeBindingSchema = z.strictObject({
   turnActive: z.boolean(),
   stateSequence: timeSchema.nullable(),
   observedState: observedRuntimeSchema.nullable(),
-  ternObservation: nativeRootSchema.optional(),
+  paneObservation: nativeRootSchema.optional(),
 }).readonly();
 export type RuntimeBinding = z.infer<typeof runtimeBindingSchema>;
 
@@ -190,17 +189,17 @@ const hostAssociationEmployeeSchema = z.strictObject({ employeeId: idSchema, rol
 export const hostAssociationRowSchema = z.discriminatedUnion("status", [
   hostAssociationEmployeeSchema.extend({
     status: z.literal("current"), launchId: idSchema, harness: runtimeHarnessSchema,
-    nativeSession: idSchema, terminalId: idSchema, source: sourceSchema,
+    nativeSession: idSchema, paneId: idSchema, source: sourceSchema,
     lastSeen: timeSchema, lastPoll: timeSchema,
   }),
   hostAssociationEmployeeSchema.extend({
     status: z.literal("unavailable"),
-    reason: z.enum(["stale-owner", "retired", "unprepared", "stale-generation", "runtime-not-ready", "runtime-error", "missing-terminal", "unobserved", "stale-connection", "stale-source", "stale-observation", "stale-poll"]),
+    reason: z.enum(["stale-owner", "retired", "unprepared", "stale-generation", "runtime-not-ready", "runtime-error", "missing-pane", "unobserved", "stale-connection", "stale-source", "stale-observation", "stale-poll"]),
   }),
 ]);
 export const hostAssociationPageSchema = z.strictObject({
   state: z.literal("observed"), scope: scopeSchema, ownerId: idSchema, ownerEpoch: timeSchema,
-  revision: timeSchema, observedAt: timeSchema, herdrSession: idSchema,
+  revision: timeSchema, observedAt: timeSchema, terminal: idSchema,
   freshness: z.strictObject({ leaseExpiresAt: timeSchema, connectionDeadlineMs: z.number().int().positive().safe() }),
   total: timeSchema, nextCursor: idSchema.nullable(), rows: z.array(hostAssociationRowSchema).max(HOST_PAGE_MAX),
 });

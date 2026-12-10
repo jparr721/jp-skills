@@ -204,11 +204,7 @@ function claudeFixture(version: string) {
   const source = realpathSync(resolve(import.meta.dir, ".."));
   const skillsRoot = realpathSync(resolve(source, "../.."));
   const claudeDir = join(root, ".claude");
-  mkdirSync(join(claudeDir, "hooks"), { recursive: true, mode: 0o700 });
-  mkdirSync(join(claudeDir, "skills"));
-  const hook = join(claudeDir, "hooks", "herdr-agent-state.sh");
-  writeFileSync(hook, "#!/bin/bash\n# HERDR_INTEGRATION_ID=claude\n# HERDR_INTEGRATION_VERSION=11\n", { mode: 0o700 });
-  writeFileSync(join(claudeDir, "settings.json"), JSON.stringify({ hooks: { SessionStart: [{ matcher: "startup", hooks: [{ type: "command", command: `bash '${hook}' session`, timeout: 10 }] }] } }), { mode: 0o600 });
+  mkdirSync(join(claudeDir, "skills"), { recursive: true, mode: 0o700 });
   const names = readdirSync(join(skillsRoot, "skills")).filter((name) => name === "jp-startup" || name === "jp-hire" || name.startsWith("jp-startup-"));
   for (const name of names) symlinkSync(join(skillsRoot, "skills", name), join(claudeDir, "skills", name));
   const claude = join(root, "claude-fixture");
@@ -242,12 +238,9 @@ test.each([
   expect(existsSync(f.launcher)).toBe(false);
   expect(existsSync(f.receipt)).toBe(false);
 });
-test("install-claude requires an executable claude, the Herdr hook and skills from this checkout", () => {
+test("install-claude requires an executable claude and skills from this checkout", () => {
   const missing = claudeFixture("2.1.302 (Claude Code)");
   expect(() => manageClaudeInstallation({ ...missing.options, claude: "must-not-execute" })).toThrow("requires Claude Code");
-  const unregistered = claudeFixture("2.1.302 (Claude Code)");
-  writeFileSync(join(unregistered.claudeDir, "settings.json"), JSON.stringify({ hooks: {} }));
-  expect(() => manageClaudeInstallation(unregistered.options)).toThrow("not registered as a SessionStart hook");
   const foreign = claudeFixture("2.1.302 (Claude Code)");
   rmSync(join(foreign.claudeDir, "skills", "jp-startup"));
   mkdirSync(join(foreign.claudeDir, "skills", "jp-startup"));
@@ -256,7 +249,7 @@ test("install-claude requires an executable claude, the Herdr hook and skills fr
   const absent = claudeFixture("2.1.302 (Claude Code)");
   rmSync(join(absent.claudeDir, "skills", "jp-hire"));
   expect(() => manageClaudeInstallation(absent.options)).toThrow("skills/jp-hire");
-  for (const f of [missing, unregistered, foreign, absent]) expect(existsSync(f.launcher)).toBe(false);
+  for (const f of [missing, foreign, absent]) expect(existsSync(f.launcher)).toBe(false);
 });
 test("uninstall-claude refuses a changed launcher or a missing receipt and preserves both files", () => {
   const f = claudeFixture("2.1.302 (Claude Code)");

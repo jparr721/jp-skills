@@ -2,7 +2,7 @@ import { existsSync, readdirSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { isLegacyBinding, startupsDirectory } from "./boot";
 import type { Json } from "./contracts";
-import { parseRuntimeHostConfig, readPrivateJson, RuntimeLaunchError, type RuntimeHostConfig } from "./v7-launch";
+import { olderRuntimeMessage, parseRuntimeHostConfig, readPrivateJson, RuntimeLaunchError, savedByOlderRuntime, type RuntimeHostConfig } from "./v7-launch";
 
 export class StartupConfigError extends Error {}
 export type StartupSummary = Readonly<{ name: string; harness: "omp" | "claude"; profile: string }>;
@@ -18,15 +18,15 @@ function configPath(home: string, name: string): string {
 function isLegacyRuntimeConfig(value: unknown): boolean {
   if (typeof value !== "object" || value === null) return false;
   if (!("home" in value)) return false;
-  if ("skillsHome" in value || "startupRoot" in value || "backend" in value || "harness" in value) return false;
+  if ("skillsHome" in value || "startupRoot" in value || "terminal" in value || "harness" in value) return false;
   if (typeof value.home !== "string") return false;
   return "stateDirectory" in value && "boundRoot" in value && "skillsRoot" in value && "socketPath" in value && "managerSession" in value;
 }
 function invalidConfig(name: string, path: string, error: unknown): StartupConfigError {
   return new StartupConfigError(`Startup ${name} saved config is invalid and needs explicit recovery: ${path}: ${error instanceof Error ? error.message : String(error)}`);
 }
-// Enumeration skips positively-recognized legacy only. Unreadable or malformed
-// records stay present so loadConfig fails them loudly with name and path.
+// Enumeration skips positively-recognized legacy and older-runtime records only. Unreadable or
+// malformed records stay present so loadConfig fails them loudly with name and path.
 function skipsLegacy(directory: string, configFile: string): boolean {
   try {
     if (isLegacyBinding(directory)) return true;
@@ -34,7 +34,8 @@ function skipsLegacy(directory: string, configFile: string): boolean {
     return false;
   }
   try {
-    return isLegacyRuntimeConfig(readPrivateJson(configFile));
+    const value: unknown = readPrivateJson(configFile);
+    return isLegacyRuntimeConfig(value) || savedByOlderRuntime(value);
   } catch {
     return false;
   }
@@ -57,6 +58,7 @@ function loadConfig(home: string, name: string): RuntimeHostConfig {
     throw invalidConfig(name, path, error);
   }
   if (isLegacyRuntimeConfig(raw)) throw new StartupConfigError(`Startup ${name} was saved in an older format that this version does not read: ${path}`);
+  if (savedByOlderRuntime(raw)) throw new StartupConfigError(`${olderRuntimeMessage} Startup ${name}: ${path}`);
   try {
     return parseRuntimeHostConfig(raw);
   } catch (error: unknown) {

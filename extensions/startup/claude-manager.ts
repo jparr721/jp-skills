@@ -4,17 +4,15 @@ import { hostname } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { z } from "zod";
 import { executionSkillsHome, assertStartupPath, bootSelection, canonicalStartupRoot, persistBinding, startupsDirectory, StartupBootError, type Selection } from "./src/boot";
-import { claudeIntegrationPath, claudeManagerArgs, requireClaudeTrust, writeClaudeFiles } from "./src/claude-launch";
+import { claudeManagerArgs, requireClaudeTrust, writeClaudeFiles } from "./src/claude-launch";
 import type { Environment } from "./src/employee-entry";
 import { scopeSchema } from "./src/contracts";
 import { loadProfile, profileText } from "./src/profiles";
+import { detectTerminal, type PaneRef } from "./src/terminal-runtime";
 import { prepareManagerLaunch, readPrivateJson, parseRuntimeHostConfig } from "./src/v7-launch";
 
 const bindingSchema = z.strictObject({ scope: scopeSchema, executionLimit: z.number().int().positive().safe().nullable() });
-export function managerLaunch(input: Readonly<{ environment: Environment; cwd: string; skillsHome: string; startupRoot: string; skillsRoot: string; bun: string }>): readonly string[] {
-  const paneId: string | undefined = input.environment.HERDR_PANE_ID?.trim();
-  if (input.environment.HERDR_ENV !== "1" || paneId === undefined || paneId === "")
-    throw new StartupBootError("startup-claude must run inside a Herdr pane (HERDR_ENV=1 and HERDR_PANE_ID)");
+export function managerLaunch(input: Readonly<{ environment: Environment; pane: PaneRef; cwd: string; skillsHome: string; startupRoot: string; skillsRoot: string; bun: string }>): readonly string[] {
   const name: string = z.string().regex(/^[a-zA-Z0-9_-]+$/).parse(input.environment.STARTUP_NAME);
   const requestedRoot: string = input.environment.STARTUP_ROOT ?? input.startupRoot;
   if (!isAbsolute(requestedRoot)) throw new StartupBootError(`STARTUP_ROOT must be absolute: ${requestedRoot}`);
@@ -30,9 +28,6 @@ export function managerLaunch(input: Readonly<{ environment: Environment; cwd: s
   if (selection === null) throw new StartupBootError(`No Startup selected for ${name}`);
   if (input.environment.CLAUDE_CONFIG_DIR !== undefined && resolve(input.environment.CLAUDE_CONFIG_DIR) !== selection.startupRoot)
     throw new StartupBootError("CLAUDE_CONFIG_DIR conflicts with the selected Startup root");
-  const claudeEnvironment: Environment = { ...input.environment, CLAUDE_CONFIG_DIR: selection.startupRoot };
-  const integration: string = claudeIntegrationPath(claudeEnvironment);
-  void integration;
   const claudeJson: string = join(selection.startupRoot, ".claude.json");
   requireClaudeTrust({ boundRoot: selection.boundRoot, startupRoot: selection.startupRoot, claudeJson });
 
@@ -43,8 +38,8 @@ export function managerLaunch(input: Readonly<{ environment: Environment; cwd: s
     throw new StartupBootError(`Startup ${saved.name} is bound to OMP; reopen its manager with OMP instead of startup-claude`);
   if (saved !== null && (saved.skillsHome !== selection.skillsHome || saved.startupRoot !== selection.startupRoot || saved.stateDirectory !== selection.startupRoot || saved.boundRoot !== selection.boundRoot || saved.managerSession !== selection.managerSession))
     throw new StartupBootError(`Saved Claude runtime does not match its Startup root binding: ${savedPath}`);
-  if (saved !== null && saved.managerPaneId !== paneId)
-    throw new StartupBootError(`Startup ${saved.name} manager belongs to Herdr pane ${saved.managerPaneId}; run startup-claude in that pane`);
+  if (saved !== null && (saved.terminal !== input.pane.terminal || saved.managerPaneId !== input.pane.paneId))
+    throw new StartupBootError(`Startup ${saved.name} manager belongs to ${saved.terminal} pane ${saved.managerPaneId}; run startup-claude in that pane`);
 
   persistBinding(selection);
   const files = writeClaudeFiles({ startupRoot: selection.startupRoot, skillsRoot: input.skillsRoot, bun: input.bun });
@@ -68,7 +63,7 @@ async function launch(): Promise<void> {
   const skillsRoot: string = resolve(environment.STARTUP_SKILLS_ROOT ?? join(import.meta.dir, "../.."));
   const requestedRoot: string = environment.STARTUP_ROOT ?? join(startupsDirectory(skillsHome), z.string().parse(environment.STARTUP_NAME));
   const args: readonly string[] = managerLaunch({
-    environment, cwd: process.cwd(), skillsHome, startupRoot: requestedRoot,
+    environment, pane: await detectTerminal(), cwd: process.cwd(), skillsHome, startupRoot: requestedRoot,
     bun: process.execPath, skillsRoot,
   });
   const startupRoot: string = canonicalStartupRoot(resolve(requestedRoot), false);

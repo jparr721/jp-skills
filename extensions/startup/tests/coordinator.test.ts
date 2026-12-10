@@ -8,14 +8,16 @@ import { join, resolve } from "node:path";
 import { z } from "zod";
 import { openStore, type StartupStore } from "../src/store";
 import { openCoordinator, serveCoordinator, type Coordinator } from "../src/coordinator";
-import type { HerdrObservation, HerdrRuntime } from "../src/herdr-runtime";
-import type { TernRuntime } from "../src/tern-runtime";
+import type { PaneRef, TerminalFailureCode, TerminalRuntime, TerminalSpawnInput } from "../src/terminal-runtime";
+import type { OmpSessionSettingsReport, RuntimeBinding } from "../src/runtime-contracts";
 import { connectEmployee } from "../src/employee-client";
 import { hostReceiptSchema, hostStatusSchema, sourceSchema } from "../src/contracts";
 import { claudeMcpConfig } from "../src/claude-launch";
 import { loadProfile, profileText, validateRoleSettings } from "../src/profiles";
 import { scanWorktreeWriters } from "../src/worktree-writers";
 import { startOwnedOmpRpc } from "../src/omp-rpc-supervisor";
+import { savedByOlderRuntime } from "../src/v7-launch";
+import { createFakeTerminal } from "./support/fake-terminal";
 
 const roots: string[] = [];
 const stores: StartupStore[] = [];
@@ -26,6 +28,7 @@ afterEach(() => {
   for (const root of roots.splice(0)) rmSync(root, { recursive: true, force: true });
 });
 const manifestSchema = z.object({ credential: z.string(), source: sourceSchema });
+const managerPid = 500;
 function fixture(executionLimit: number, storeFactory?: typeof openStore) {
   return harnessFixture(executionLimit, "omp", undefined, undefined, storeFactory);
 }
@@ -38,9 +41,7 @@ function harnessFixture(executionLimit: number, harness: "omp" | "claude", manag
   mkdirSync(boundRoot);
   const startupRoot = join(home, "startup", "test");
   const stateDirectory = startupRoot;
-  mkdirSync(join(startupRoot, "hooks"), { recursive: true, mode: 0o700 });
-  writeFileSync(join(startupRoot, "hooks", "herdr-agent-state.sh"), "# HERDR_INTEGRATION_ID=claude\n# HERDR_INTEGRATION_VERSION=11\n", { mode: 0o600 });
-  writeFileSync(join(startupRoot, "settings.json"), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: join(startupRoot, "hooks", "herdr-agent-state.sh") }] }] } }), { mode: 0o600 });
+  mkdirSync(startupRoot, { recursive: true, mode: 0o700 });
   writeFileSync(join(startupRoot, ".claude.json"), JSON.stringify({ projects: { [boundRoot]: { hasTrustDialogAccepted: true } } }), { mode: 0o600 });
   const managerFile = join(root, "manager.jsonl");
   writeFileSync(managerFile, JSON.stringify({ type: "session", id: "manager-session" }) + "\n");
@@ -49,55 +50,79 @@ function harnessFixture(executionLimit: number, harness: "omp" | "claude", manag
   const store = (storeFactory ?? openStore)({ path: join(stateDirectory, "staff.sqlite"), scope: { skillsHome: home, startupRoot, boundRoot, host: "host", name: "test", managerSession: "manager-session" }, owner: { id: "coordinator", managerGeneration: 1, leaseMs: 60000 }, now: () => now });
   stores.push(store);
   store.initializeRoleSettings(harness);
-  const managerNative = harness === "claude" ? "manager-session" : managerFile;
-  const observations: HerdrObservation[] = [{ harness, name: "manager", workspaceId: "w1", tabId: "w1:t1", paneId: "w1:p1", terminalId: "term1", nativeSession: managerNative, state: "idle", stateSequence: 1, interactiveReady: true }];
-  const launches: Readonly<{ harness: "omp" | "claude"; paneId: string; name: string; args: readonly string[] }>[] = [];
-  const layouts: Readonly<Record<string, string>>[] = [];
-  let next = 2;
+  const terminal = createFakeTerminal({ selfPid: managerPid });
+  const launches: TerminalSpawnInput[] = [];
+  const transcripts = new Map<string, string>();
+  const lifecycles = new Map<string, { paneId: string; pid: number; sessionId: string; sequence: number; sample: string | null }>();
   let launchBarrier: Promise<void> | null = null;
-  let layoutFailure: Error | null = null;
-  let layoutCalls = 0;
-  let observationFailure: Error | null = null;
-  let observationBarrier: Promise<void> | null = null;
-  const herdr: HerdrRuntime = {
-    check: async () => {},
-    renameCrew: async () => {},
-    createCrew: async (input) => {
-      layouts.push(input.env);
-      layoutCalls += 1;
-      if (layoutFailure) throw layoutFailure;
-      return { tabId: `w1:t${next}`, rootPaneId: `w1:p${next++}` };
-    },
-    split: async (input) => { layouts.push(input.env); return `w1:p${next++}`; },
-    launch: async (input) => {
+  let ownershipBarrier: Promise<void> | null = null;
+  let ownershipFailure: Error | null = null;
+  let absenceFailure: Error | null = null;
+  const runtime: TerminalRuntime = {
+    ...terminal.runtime,
+    spawn: async (input) => {
       launches.push(input);
       if (launchBarrier) await launchBarrier;
-      const nativeSession = input.harness === "claude" ? input.args[input.args.indexOf("--session-id") + 1]! : join(root, `${input.name}.jsonl`);
-      if (input.harness === "omp") writeFileSync(nativeSession, JSON.stringify({ type: "session", id: input.name }) + "\n");
-      const observation: HerdrObservation = { harness: input.harness, name: input.name, workspaceId: "w1", tabId: "w1:t2", paneId: input.paneId, terminalId: `term-${input.name}`, nativeSession, state: "idle", stateSequence: 1, interactiveReady: true };
-      observations.push(observation);
-      return observation;
+      const created = await terminal.runtime.spawn(input);
+      if (input.argv[0] === "omp") {
+        const session = `s-${input.key.replaceAll("-", "").slice(0, 28)}`;
+        const file = join(root, `${session}.jsonl`);
+        writeFileSync(file, JSON.stringify({ type: "session", id: session }) + "\n");
+        transcripts.set(created.paneId, file);
+      }
+      return created;
     },
-    observe: async () => { if (observationBarrier) await observationBarrier; if (observationFailure) throw observationFailure; return observations; },
+    ownsProcess: async (input) => { if (ownershipBarrier) await ownershipBarrier; if (ownershipFailure) throw ownershipFailure; return terminal.runtime.ownsProcess(input); },
+    isAbsent: async (input) => { if (absenceFailure) throw absenceFailure; return terminal.runtime.isAbsent(input); },
   };
-  const config = { name: "test", stateDirectory, startupRoot, skillsHome: home, boundRoot, skillsRoot: resolve(import.meta.dir, "../../.."), socketPath: join(stateDirectory, "runtime.sock"), herdrSession: "fixture-herdr", profile: "default", herdrIntegration: "/fixture/herdr.ts", managerSession: "manager-session", managerFile, managerPaneId: "w1:p1", managerCredential: "manager-secret", policy: { tickMs: 10, paCadenceMs: 100, progressDeadlineMs: 200, connectionDeadlineMs: 1000, executionLimit }, ...(harness === "claude" ? { harness } : {}) };
-  const coordinator: Coordinator = openCoordinator({ store, herdr, config, now: () => { const value = now; now += clockStep; return value; }, ...(managerRpc ? { managerRpc } : {}), ...(writerScan ? { writerScan } : {}) });
-  async function admit(employeeId: string): Promise<string> {
-    const runtime = store.runtimeBindings().findLast((r) => r.employeeId === employeeId);
-    if (!runtime) throw new Error("Missing runtime");
-    const manifest = manifestSchema.parse(JSON.parse(readFileSync(join(stateDirectory, "launches", `${runtime.launchId}.json`), "utf8")));
-    const observation = observations.find((o) => o.paneId === runtime.paneId);
-    if (!observation?.nativeSession) throw new Error("Missing observation");
-    return (await coordinator.admit({ credential: manifest.credential, nativeSession: observation.nativeSession, ...(runtime.settings.requested.harness === "omp" ? { agentSessionId: z.object({ id: z.string() }).parse(JSON.parse(readFileSync(observation.nativeSession, "utf8").split("\n")[0]!)).id } : {}), paneId: observation.paneId, source: manifest.source })).connection;
+  const config = { name: "test", stateDirectory, startupRoot, skillsHome: home, boundRoot, skillsRoot: resolve(import.meta.dir, "../../.."), socketPath: join(stateDirectory, "runtime.sock"), terminal: runtime.terminal, profile: "default", managerSession: "manager-session", managerFile, managerPaneId: terminal.self.paneId, managerPid, managerCredential: "manager-secret", policy: { tickMs: 10, paCadenceMs: 100, progressDeadlineMs: 200, connectionDeadlineMs: 1000, executionLimit }, ...(harness === "claude" ? { harness } : {}) };
+  const coordinator: Coordinator = openCoordinator({ store, terminal: runtime, config, now: () => { const value = now; now += clockStep; return value; }, ...(managerRpc ? { managerRpc } : {}), ...(writerScan ? { writerScan } : {}) });
+  function binding(employeeId: string): RuntimeBinding {
+    const found = store.runtimeBindings().findLast((r) => r.employeeId === employeeId);
+    if (!found) throw new Error("Missing runtime");
+    return found;
+  }
+  function identity(employeeId: string): Readonly<{ paneId: string; pid: number; nativeSession: string; agentSessionId: string }> {
+    const bound = binding(employeeId);
+    if (bound.paneId === null) throw new Error("Missing pane");
+    const pid = terminal.panes.get(bound.paneId)?.pid;
+    const nativeSession = bound.nativeSession ?? transcripts.get(bound.paneId);
+    if (!pid || !nativeSession) throw new Error("Missing native process");
+    const agentSessionId = bound.settings.requested.harness === "claude" ? nativeSession : z.object({ id: z.string() }).parse(JSON.parse(readFileSync(nativeSession, "utf8").split("\n")[0]!)).id;
+    return { paneId: bound.paneId, pid, nativeSession, agentSessionId };
+  }
+  function sample(employeeId: string) {
+    const found = identity(employeeId);
+    return { paneId: found.paneId, pid: found.pid, sessionId: found.agentSessionId, phase: "working" as const, pendingMessages: false };
+  }
+  function track(connection: string, employeeId: string, lifecycleSequence: number): string {
+    const found = identity(employeeId);
+    lifecycles.set(connection, { paneId: found.paneId, pid: found.pid, sessionId: found.agentSessionId, sequence: lifecycleSequence, sample: null });
+    return connection;
+  }
+  async function admit(employeeId: string, target: Coordinator = coordinator): Promise<string> {
+    const manifest = manifestSchema.parse(JSON.parse(readFileSync(join(stateDirectory, "launches", `${binding(employeeId).launchId}.json`), "utf8")));
+    const found = identity(employeeId);
+    const receipt = await target.admit({ credential: manifest.credential, nativeSession: found.nativeSession, agentSessionId: found.agentSessionId, paneId: found.paneId, pid: found.pid, source: manifest.source });
+    return track(receipt.connection, employeeId, receipt.lifecycleSequence);
+  }
+  function poll(connection: string, options: Readonly<{ phase?: "working" | "idle"; report?: OmpSessionSettingsReport; sequence?: number }> = {}) {
+    const lifecycle = lifecycles.get(connection);
+    if (!lifecycle) throw new Error("Untracked connection");
+    const current = { paneId: lifecycle.paneId, pid: lifecycle.pid, sessionId: lifecycle.sessionId, phase: options.phase ?? "working", pendingMessages: false };
+    if (JSON.stringify(current) !== lifecycle.sample) { lifecycle.sequence += 1; lifecycle.sample = JSON.stringify(current); }
+    return coordinator.poll(connection, options.report, options.sequence, { ...current, sequence: lifecycle.sequence });
   }
   async function ready() {
     await coordinator.start();
-    const manager = await coordinator.admit({ credential: "manager-secret", nativeSession: managerNative, paneId: "w1:p1", source: store.runtimeBindings().find((r) => r.employeeId === "manager")!.source });
-    await coordinator.command(manager.connection, { kind: "ensure_pa" });
+    const manager = await admit("manager");
+    await coordinator.command(manager, { kind: "ensure_pa" });
     const pa = store.snapshot().employees.find((e) => e.role === "pa");
     if (!pa) throw new Error("Missing PA");
     const paConnection = await admit(pa.id);
-    return { manager: manager.connection, pa: pa.id, paConnection };
+    await poll(manager);
+    await poll(paConnection);
+    return { manager, pa: pa.id, paConnection };
   }
   async function delegate(manager: string, eventId: string) {
     await coordinator.command(manager, { kind: "intake", eventId, input: "fix", amendItemIds: [] });
@@ -113,7 +138,7 @@ function harnessFixture(executionLimit: number, harness: "omp" | "claude", manag
     if (validated.status !== "accepted") throw new Error(validated.reason);
     store.saveRoleSettings({ manager: store.managerBinding, requested: validated.requested, expectedRevision: saved.revision });
   }
-  return { advancingClock: () => { clockStep = 1; }, coordinator, herdr, store, config, observations, launches, layouts, root, home, ready, admit, delegate, setRoleSettings, advance: (time: number) => { now = time; }, delayLaunch: (barrier: Promise<void>) => { launchBarrier = barrier; }, delayObservation: (barrier: Promise<void>) => { observationBarrier = barrier; }, failLayout: (error: Error) => { layoutFailure = error; }, failObservation: (error: Error | null) => { observationFailure = error; }, layoutCalls: () => layoutCalls };
+  return { advancingClock: () => { clockStep = 1; }, coordinator, runtime, terminal, store, config, launches, root, home, ready, admit, poll, track, sample, delegate, setRoleSettings, advance: (time: number) => { now = time; }, delayLaunch: (barrier: Promise<void>) => { launchBarrier = barrier; }, delayOwnership: (barrier: Promise<void>) => { ownershipBarrier = barrier; }, failTerminal: (error: Error | null, code?: TerminalFailureCode) => { terminal.failLookups(error?.message ?? null, code); }, failOwnership: (error: Error | null) => { ownershipFailure = error; }, failAbsence: (error: Error | null) => { absenceFailure = error; } };
 }
 
 test("a requested PA resumes its saved preflight after coordinator restart", async () => {
@@ -137,35 +162,32 @@ test("a requested PA resumes its saved preflight after coordinator restart", asy
     now: () => 2000,
   });
   stores.push(store);
-  const restarted = openCoordinator({ store, herdr: f.herdr, config: f.config, now: () => 2000 });
-  const managerObservation = f.observations.splice(0, 1)[0];
-  if (!managerObservation) throw new Error("Missing manager observation");
+  const restarted = openCoordinator({ store, terminal: f.runtime, config: f.config, now: () => 2000 });
+  f.terminal.exitProcess(managerPid);
   await expect(restarted.start()).rejects.toThrow("Manager pane");
   expect(store.runtimeBindings().findLast((runtime) => runtime.employeeId === paEmployee.id)?.state).toBe("prepared");
-  expect(f.layoutCalls()).toBe(0);
   expect(f.launches).toHaveLength(0);
 
-  f.observations.push(managerObservation);
+  f.terminal.addProcess(managerPid, null);
   writeFileSync(join(f.config.startupRoot, ".claude.json"), JSON.stringify({ projects: { [f.config.boundRoot]: { hasTrustDialogAccepted: true } } }), { mode: 0o600 });
   await restarted.start();
   const managerRuntime = store.runtimeBindings().find((runtime) => runtime.employeeId === "manager")!;
-  const resumedManager = await restarted.admit({ credential: f.config.managerCredential, nativeSession: f.config.managerFile, paneId: f.config.managerPaneId, source: managerRuntime.source });
+  const resumedManager = await restarted.admit({ credential: f.config.managerCredential, nativeSession: f.config.managerFile, agentSessionId: f.config.managerSession, paneId: f.config.managerPaneId, pid: managerPid, source: managerRuntime.source });
   await restarted.command(resumedManager.connection, { kind: "ensure_pa" });
 
   const resumedPa = store.runtimeBindings().findLast((runtime) => runtime.employeeId === paEmployee.id);
   expect(resumedPa?.launchId).toBe(pa.launchId);
   expect(resumedPa?.state).toBe("starting");
-  expect(f.layoutCalls()).toBe(1);
   expect(f.launches).toHaveLength(1);
 });
 
-test("admission preserves observation progress committed while its Herdr read is pending", async () => {
+test("admission preserves lifecycle progress committed while its ownership proof is pending", async () => {
   const f = fixture(8);
   const { pa } = await f.ready();
   const saved = f.store.runtimeBindings().find((r) => r.employeeId === pa);
   if (!saved?.nativeSession) throw new Error("PA identity missing");
   const barrier = Promise.withResolvers<void>();
-  f.delayObservation(barrier.promise);
+  f.delayOwnership(barrier.promise);
   const admitting = f.admit(pa);
   f.store.observeRuntime({ employeeId: pa, generation: saved.generation, nativeSession: saved.nativeSession, state: "done", sequence: 10, observedAt: 1000 });
   barrier.resolve();
@@ -178,15 +200,14 @@ test("OMP launches select the Startup's profile through OMP_PROFILE alone and pi
   await f.ready();
   const saved = f.store.runtimeBindings().find((entry) => entry.employeeId !== "manager");
   if (!saved) throw new Error("Missing PA launch");
-  expect(f.layouts[0]).toEqual({
+  expect(f.launches[0]?.env).toEqual({
     JP_SKILLS_HOME: f.config.skillsHome,
     STARTUP_ROOT: f.config.startupRoot,
     STARTUP_V7_MANIFEST: join(f.config.startupRoot, "launches", `${saved.launchId}.json`),
     OMPCODE: "",
     OMP_PROFILE: "default",
-    STARTUP_HERDR_OMP_EXTENSION: f.config.herdrIntegration,
   });
-  expect(f.launches[0]?.args).not.toContain("--profile");
+  expect(f.launches[0]?.argv).not.toContain("--profile");
   expect(existsSync(join(f.config.startupRoot, "staff.sqlite"))).toBe(true);
 });
 
@@ -202,9 +223,9 @@ test("OMP employees of a Startup on a named profile record it in their manifest 
   if (binding === undefined) throw new Error("Missing devops launch");
   const manifest = z.object({ profile: z.string() }).parse(JSON.parse(readFileSync(join(f.config.stateDirectory, "launches", `${binding.launchId}.json`), "utf8")));
   expect(manifest.profile).toBe("work");
-  const launch = f.launches.find((entry) => entry.name === `s-${binding.launchId.replaceAll("-", "").slice(0, 28)}`);
-  expect(launch?.args).not.toContain("--profile");
-  expect(f.layouts.at(-1)?.OMP_PROFILE).toBe("work");
+  const launch = f.launches.find((entry) => entry.key === binding.launchId);
+  expect(launch?.argv).not.toContain("--profile");
+  expect(f.launches.at(-1)?.env.OMP_PROFILE).toBe("work");
 });
 
 test("one Startup freezes six role settings and launches mixed OMP and interactive Claude processes", async () => {
@@ -230,11 +251,12 @@ test("one Startup freezes six role settings and launches mixed OMP and interacti
   expect(runtimeByRole.get("qa")?.settings.requested.harness).toBe("omp");
   expect(runtimeByRole.get("dev")?.settings.requested.harness).toBe("claude");
   expect(runtimeByRole.get("devops")?.settings.requested.harness).toBe("omp");
-  expect(f.launches.map((launch) => launch.harness)).toEqual(["claude", "claude", "omp", "claude", "omp"]);
-  expect(f.launches.find((launch) => launch.name === `s-${runtimeByRole.get("qa")?.launchId.replaceAll("-", "").slice(0, 28)}`)?.args.slice(-4)).toEqual(["--model", "openai/gpt-5.2", "--thinking", "medium"]);
-  expect(f.launches.find((launch) => launch.name === `s-${runtimeByRole.get("devops")?.launchId.replaceAll("-", "").slice(0, 28)}`)?.args.slice(-4)).toEqual(["--model", "anthropic/claude-sonnet-4-5", "--thinking", "auto"]);
-  expect(f.layouts.filter((env) => env.OMP_PROFILE !== undefined).every((env) => env.OMP_PROFILE === "default" && env.PI_CODING_AGENT_DIR === undefined)).toBe(true);
-  expect(f.layouts.filter((env) => env.CLAUDE_CONFIG_DIR !== undefined).every((env) => env.CLAUDE_CONFIG_DIR === f.config.startupRoot)).toBe(true);
+  expect(f.launches.map((launch) => launch.argv[0])).toEqual(["claude", "claude", "omp", "claude", "omp"]);
+  expect(f.launches.find((launch) => launch.key === runtimeByRole.get("qa")?.launchId)?.argv.slice(-4)).toEqual(["--model", "openai/gpt-5.2", "--thinking", "medium"]);
+  expect(f.launches.find((launch) => launch.key === runtimeByRole.get("devops")?.launchId)?.argv.slice(-4)).toEqual(["--model", "anthropic/claude-sonnet-4-5", "--thinking", "auto"]);
+  const environments = f.launches.map((launch) => launch.env);
+  expect(environments.filter((env) => env.OMP_PROFILE !== undefined).every((env) => env.OMP_PROFILE === "default" && env.PI_CODING_AGENT_DIR === undefined)).toBe(true);
+  expect(environments.filter((env) => env.CLAUDE_CONFIG_DIR !== undefined).every((env) => env.CLAUDE_CONFIG_DIR === f.config.startupRoot)).toBe(true);
   const architect = idsByRole.get("architect");
   if (architect === undefined) throw new Error("Missing architect employee");
   expect(team.architect).toBe(architect);
@@ -251,16 +273,17 @@ test("OMP session reports persist actual catalog and state only for the authenti
   if (!runtime?.nativeSession || runtime.paneId === null) throw new Error("Missing admitted OMP native session");
   const manifest = manifestSchema.parse(JSON.parse(readFileSync(join(f.config.stateDirectory, "launches", `${runtime.launchId}.json`), "utf8")));
   servers.push(serveCoordinator({ coordinator: f.coordinator, socketPath: f.config.socketPath }));
-  const client = await connectEmployee({ socketPath: f.config.socketPath, credential: manifest.credential, nativeSession: runtime.nativeSession, agentSessionId: `s-${runtime.launchId.replaceAll("-", "").slice(0, 28)}`, paneId: runtime.paneId, source: manifest.source });
+  const sample = f.sample(pa);
+  const client = await connectEmployee({ socketPath: f.config.socketPath, credential: manifest.credential, nativeSession: runtime.nativeSession, agentSessionId: `s-${runtime.launchId.replaceAll("-", "").slice(0, 28)}`, paneId: runtime.paneId, pid: sample.pid, source: manifest.source });
   const report = { status: "available" as const, nativeSession: runtime.nativeSession, agentSessionId: `s-${runtime.launchId.replaceAll("-", "").slice(0, 28)}`, observedAt: 2000, model: { provider: "openai", id: "gpt-5.2", name: "GPT-5.2" }, availableModels: [{ provider: "openai", id: "gpt-5.2", name: "GPT-5.2" }], configuredEffort: "high", effectiveEffort: "high", availableEfforts: ["low", "high"] };
-  await client.poll(report);
+  await client.poll(sample, report);
   expect(f.store.runtimeCapability(pa, runtime.generation)).toMatchObject({ status: "available", availableModels: [{ id: "gpt-5.2" }], availableEfforts: ["low", "high"] });
   expect(f.store.effectiveRoleSettings(pa, runtime.generation)).toMatchObject({ status: "available", model: { id: "gpt-5.2" }, configuredEffort: "high", effectiveEffort: "high", session: { ownerId: "coordinator", employeeId: pa, generation: runtime.generation, launchId: runtime.launchId, nativeSession: runtime.nativeSession, agentSessionId: `s-${runtime.launchId.replaceAll("-", "").slice(0, 28)}` } });
-  await expect(client.poll({ ...report, agentSessionId: "another-omp-session", observedAt: 2001 })).rejects.toThrow("authenticated native session");
-  await client.poll({ ...report, observedAt: 1999 });
+  await expect(client.poll(sample, { ...report, agentSessionId: "another-omp-session", observedAt: 2001 })).rejects.toThrow("authenticated native session");
+  await client.poll(sample, { ...report, observedAt: 1999 });
   expect(f.store.effectiveRoleSettings(pa, runtime.generation)?.observedAt).toBe(1000);
   const unavailable = { status: "unavailable" as const, reason: "omp_session_api_unavailable" as const, nativeSession: runtime.nativeSession, agentSessionId: `s-${runtime.launchId.replaceAll("-", "").slice(0, 28)}`, observedAt: 2002 };
-  await client.poll(unavailable);
+  await client.poll(sample, unavailable);
   expect(f.store.runtimeCapability(pa, runtime.generation)).toMatchObject({ status: "unavailable", reason: "omp_session_api_unavailable" });
   expect(f.store.effectiveRoleSettings(pa, runtime.generation)).toMatchObject({ status: "unavailable", reason: "omp_session_api_unavailable" });
   const uncertain = f.store.runtimeBindings().findLast((entry) => entry.employeeId === pa);
@@ -293,7 +316,7 @@ test("a failed unadmitted boot immediately persists a redacted manager alert and
   expect(f.store.runtimeBindings().find((r) => r.launchId === saved.launchId)?.state).toBe("ready");
 });
 
-test("Herdr interactive readiness cannot hide a reported boot failure during launch", async () => {
+test("a pending pane spawn cannot hide a reported boot failure", async () => {
   const f = fixture(8);
   await f.coordinator.start();
   const manager = await f.admit("manager");
@@ -302,7 +325,7 @@ test("Herdr interactive readiness cannot hide a reported boot failure during lau
   const starting = f.coordinator.command(manager, { kind: "ensure_pa" });
   try {
     const deadline = Date.now() + 1000;
-    while (!f.store.runtimeBindings().some((r) => r.employeeId !== "manager" && r.paneId !== null) && Date.now() < deadline) await Bun.sleep(1);
+    while (f.launches.length === 0 && Date.now() < deadline) await Bun.sleep(1);
     const saved = f.store.runtimeBindings().find((r) => r.employeeId !== "manager");
     if (!saved) throw new Error("Missing PA launch");
     const manifest = manifestSchema.parse(JSON.parse(readFileSync(join(f.config.stateDirectory, "launches", `${saved.launchId}.json`), "utf8")));
@@ -313,42 +336,63 @@ test("Herdr interactive readiness cannot hide a reported boot failure during lau
   } finally { barrier.resolve(); await starting.catch(() => undefined); }
 });
 
-test("lost Herdr supervision degrades fresh PA connections and persists a manager blocker", async () => {
+test("lost terminal supervision degrades health, fails unproven work without revoking and recovers", async () => {
   const f = fixture(8);
   const { manager, paConnection } = await f.ready();
-  f.failObservation(new Error("observer connection unavailable"));
+  f.failTerminal(new Error("terminal connection unavailable"));
   await expect(f.coordinator.tick()).resolves.toBeUndefined();
-  await f.coordinator.poll(paConnection);
-  expect(JSON.stringify(await f.coordinator.command(manager, { kind: "staff" }))).toContain("pa-observer-unavailable");
-  expect(f.store.snapshot().messages.some((m) => m.recipient === "manager" && JSON.stringify(m.payload).includes('"kind":"herdr-unavailable"'))).toBe(true);
-  await f.coordinator.command(manager, { kind: "intake", eventId: "event", input: "work", amendItemIds: [] });
-  await expect(f.coordinator.command(manager, { kind: "delegate", eventId: "event", developers: 1 })).rejects.toThrow("observer connection unavailable");
-  f.failObservation(null);
+  await expect(f.poll(paConnection)).rejects.toThrow("terminal connection unavailable");
+  expect(JSON.stringify(f.coordinator.hostStatus({}))).toContain("pa-observer-unavailable");
+  expect(f.coordinator.health().status).toBe("degraded");
+  const alerts = f.store.snapshot().messages.filter((m) => m.recipient === "manager");
+  expect(alerts.some((m) => JSON.stringify(m.payload).includes('"kind":"terminal-unavailable"'))).toBe(true);
+  expect(alerts.some((m) => JSON.stringify(m.payload).includes('"kind":"observation-unavailable"'))).toBe(false);
+  await expect(f.coordinator.command(manager, { kind: "intake", eventId: "event", input: "work", amendItemIds: [] })).rejects.toThrow("terminal connection unavailable");
+  await expect(f.coordinator.command(manager, { kind: "delegate", eventId: "event", developers: 1 })).rejects.toThrow("terminal connection unavailable");
+  expect(f.launches).toHaveLength(1);
+  f.failTerminal(null);
   await f.coordinator.tick();
+  await f.poll(paConnection);
   expect(JSON.stringify(await f.coordinator.command(manager, { kind: "staff" }))).toContain('"health":"ready"');
+  await f.delegate(manager, "event");
+  expect(f.launches).toHaveLength(4);
 });
 
-test("supervision does not treat the same native identity as observed under another harness", async () => {
+test("a failed employee ownership lookup is reported as terminal-unavailable and keeps the connection", async () => {
   const f = fixture(8);
-  const { pa } = await f.ready();
-  const runtime = f.store.runtimeBindings().findLast((entry) => entry.employeeId === pa);
-  if (runtime?.paneId === null || runtime === undefined) throw new Error("Missing PA runtime binding");
-  const index = f.observations.findIndex((observation) => observation.paneId === runtime.paneId);
-  const observation = f.observations[index];
-  if (observation === undefined) throw new Error("Missing PA Herdr observation");
-  f.observations[index] = { ...observation, harness: "claude" };
+  const { manager, paConnection } = await f.ready();
+  f.failOwnership(new Error("registry lookup failed"));
   await f.coordinator.tick();
-  expect(f.store.runtimeBindings().findLast((entry) => entry.employeeId === pa)).toMatchObject({ error: "Herdr session not observed" });
+  const alerts = f.store.snapshot().messages.filter((m) => m.recipient === "manager").map((m) => JSON.stringify(m.payload));
+  expect(alerts.some((payload) => payload.includes('"kind":"terminal-unavailable"') && payload.includes("registry lookup failed"))).toBe(true);
+  expect(alerts.some((payload) => payload.includes('"kind":"observation-unavailable"') || payload.includes("is not live in its reserved pane"))).toBe(false);
+  expect(f.coordinator.health().status).toBe("degraded");
+  f.failOwnership(null);
+  await f.poll(paConnection);
+  await f.poll(manager);
+  await f.coordinator.tick();
+  expect(f.coordinator.health().status).toBe("running");
 });
 
-test("one conflicting employee observation does not trigger periodic PA work", async () => {
+test("a terminal without a process verb blocks admission and replacement", async () => {
+  const f = fixture(8);
+  const { manager } = await f.ready();
+  const team = await f.delegate(manager, "unsupported");
+  f.advance(2500);
+  const current = await f.admit("manager");
+  f.failTerminal(new Error("the terminal has no process verb"), "unsupported");
+  await expect(f.admit(team.architect)).rejects.toThrow("no process verb");
+  await expect(f.coordinator.command(current, { kind: "replace", employeeId: team.architect, evidence: "Stopped the original launch" })).rejects.toThrow("no process verb");
+  f.failTerminal(null);
+  expect(f.store.runtimeBindings().findLast((r) => r.employeeId === team.architect)).toMatchObject({ generation: 1, state: "starting" });
+});
+
+test("one lost employee process does not trigger periodic PA work", async () => {
   const f = fixture(8);
   const { manager, pa } = await f.ready();
   const team = await f.delegate(manager, "observation-fault");
   await f.admit(team.architect);
-  const saved = f.store.runtimeBindings().find((r) => r.employeeId === team.architect);
-  if (!saved?.nativeSession) throw new Error("Missing architect runtime");
-  f.store.observeRuntime({ employeeId: saved.employeeId, generation: saved.generation, nativeSession: saved.nativeSession, state: "working", sequence: 1, observedAt: 1000 });
+  f.terminal.exitProcess(f.sample(team.architect).pid);
   await expect(f.coordinator.tick()).resolves.toBeUndefined();
   expect(f.store.snapshot().messages.some((m) => m.recipient === pa && m.id.startsWith("pa-check-"))).toBe(false);
   expect(f.store.runtimeBindings().find((r) => r.employeeId === pa)?.stateSequence).toBe(1);
@@ -371,24 +415,24 @@ test("malformed queue degrades health without PA checks and recovers after repai
   expect((await fetch("http://localhost/health", { unix: f.config.socketPath })).status).toBe(200);
 });
 
-test("failed observation collection degrades health without scheduling PA checks", async () => {
+test("a failed terminal probe degrades health without scheduling PA checks", async () => {
   const f = fixture(8);
   const { pa } = await f.ready();
-  f.failObservation(new Error("controlled observation outage"));
+  f.failTerminal(new Error("controlled terminal outage"));
   await expect(f.coordinator.tick()).resolves.toBeUndefined();
   expect(f.store.snapshot().messages.some((m) => m.recipient === pa && m.id.startsWith("pa-check-"))).toBe(false);
   expect(f.coordinator.health().status).toBe("degraded");
-  f.failObservation(null);
+  f.failTerminal(null);
   await f.coordinator.tick();
   expect(f.coordinator.health().status).toBe("running");
 });
 
-test("lost observations mean unknown manager presence and do not flood the PA with false offline duties", async () => {
+test("a terminal outage means unknown manager presence and does not flood the PA with false offline duties", async () => {
   const f = fixture(8);
   const { manager, pa } = await f.ready();
-  f.failObservation(new Error("controlled missing snapshot"));
+  f.failTerminal(new Error("controlled terminal outage"));
   await f.coordinator.tick();
-  await f.coordinator.poll(manager);
+  await expect(f.poll(manager)).rejects.toThrow("controlled terminal outage");
   f.advance(1050);
   await f.coordinator.tick();
   const messages = f.store.snapshot().messages;
@@ -401,7 +445,7 @@ test("PA control polling does not depend on loading unrelated global history", a
   const { paConnection } = await f.ready();
   const snapshot = f.store.snapshot;
   f.store.snapshot = () => { throw new Error("unrelated global history unavailable"); };
-  try { await expect(f.coordinator.poll(paConnection)).resolves.toMatchObject({ toolBlockReason: null, waitReason: null }); }
+  try { await expect(f.poll(paConnection)).resolves.toMatchObject({ toolBlockReason: null, waitReason: null }); }
   finally { f.store.snapshot = snapshot; }
 });
 
@@ -414,7 +458,7 @@ test("health reports stale supervision even when the native manager still exists
   expect(f.coordinator.health().status).toBe("degraded");
   await f.coordinator.tick();
   expect(f.coordinator.health()).toMatchObject({ status: "degraded", readyForAdmission: true, manager: { connected: false }, supervision: { lastCompletedAt: 2500 } });
-  await f.coordinator.poll((await f.ready()).manager);
+  await f.poll((await f.ready()).manager);
   expect(f.coordinator.health()).toMatchObject({ status: "running", manager: { connected: true } });
 });
 
@@ -428,7 +472,7 @@ test("unclassified human input receives its own stale alert despite other manage
   expect(f.store.snapshot().messages.some((m) => m.recipient === "manager" && JSON.stringify(m.payload).includes('"kind":"stale-input"') && m.correlation === "waiting-input")).toBe(true);
 });
 
-test("an existing crew can report while a new crew waits for native readiness", async () => {
+test("an existing crew can report while a new crew waits for its pane spawn", async () => {
   const f = fixture(8);
   const { manager } = await f.ready();
   const first = await f.delegate(manager, "first");
@@ -453,14 +497,18 @@ test("uncertain pane creation is fenced before a manager retries activation", as
   const { manager } = await f.ready();
   const receipt = z.object({ employees: z.array(z.object({ id: z.string() })) }).parse(await f.coordinator.command(manager, { kind: "hire", requestId: "hire-ops", role: "devops", additional: 1 }));
   const id = receipt.employees[0]!.id;
-  f.failLayout(new Error("ambiguous create response"));
+  f.terminal.failNextSpawn({ uncertain: true, message: "ambiguous create response" });
   await f.coordinator.command(manager, { kind: "activate", employeeIds: [id] });
   await f.coordinator.launching();
   expect(f.store.snapshot().messages.some((m) => m.recipient === "manager" && JSON.stringify(m.payload).includes('"kind":"layout-uncertain"') && JSON.stringify(m.payload).includes("ambiguous"))).toBe(true);
-  const calls = f.layoutCalls();
+  const calls = f.launches.length;
   await expect(f.coordinator.command(manager, { kind: "activate", employeeIds: [id] })).rejects.toThrow("reconciliation");
-  expect(f.layoutCalls()).toBe(calls);
-  expect(f.store.runtimeBindings().findLast((r) => r.employeeId === id)?.state).toBe("uncertain");
+  expect(f.launches.length).toBe(calls);
+  expect(f.store.runtimeBindings().findLast((r) => r.employeeId === id)).toMatchObject({ state: "uncertain", paneId: null });
+  f.advance(2500);
+  const current = await f.admit("manager");
+  await expect(f.coordinator.command(current, { kind: "replace", employeeId: id, evidence: "Stopped the ambiguous launch" })).rejects.toThrow("cannot prove an unknown allocation");
+  expect(f.store.runtimeBindings().filter((r) => r.employeeId === id)).toHaveLength(1);
 });
 
 test("boot does not reserve a PA and on-demand retries reuse one identity", async () => {
@@ -468,7 +516,6 @@ test("boot does not reserve a PA and on-demand retries reuse one identity", asyn
   await f.coordinator.start();
   await f.coordinator.start();
   expect(f.store.snapshot().employees.filter((e) => e.role === "pa")).toHaveLength(0);
-  expect(f.layoutCalls()).toBe(0);
   expect(f.launches).toHaveLength(0);
   const manager = await f.admit("manager");
   const first = await f.coordinator.command(manager, { kind: "ensure_pa" });
@@ -496,7 +543,7 @@ test("changed manager or loop source fences existing and new manager admission",
     const receipt = readFileSync(manifest, "utf8");
     writeFileSync(join(skillsRoot, "skills", changed, "SKILL.md"), `Changed ${changed}`);
     await expect(f.coordinator.command(connection, { kind: "staff" })).rejects.toThrow("Canonical source changed");
-    await expect(f.coordinator.admit({ credential: f.config.managerCredential, nativeSession: f.config.managerFile, paneId: f.config.managerPaneId, source: saved.source })).rejects.toThrow("Canonical source changed");
+    await expect(f.coordinator.admit({ credential: f.config.managerCredential, nativeSession: f.config.managerFile, agentSessionId: f.config.managerSession, paneId: f.config.managerPaneId, pid: managerPid, source: saved.source })).rejects.toThrow("Canonical source changed");
     await expect(f.coordinator.start()).rejects.toThrow("Saved launch source differs");
     expect(f.store.runtimeBindings()).toEqual(before.map((entry) => entry.employeeId === "manager" ? { ...entry, state: "ready", nativeSession: f.config.managerFile, lastPoll: 1000 } : entry));
     expect(readFileSync(manifest, "utf8")).toBe(receipt);
@@ -522,7 +569,7 @@ test("a crew is atomic membership and cannot claim before every member binds", a
   const architect = await f.admit(team.architect);
   expect(await f.coordinator.command(architect, { kind: "claim" })).toBeNull();
   await expect(f.coordinator.command(architect, { kind: "begin_turn" })).rejects.toThrow("crew");
-  expect((await f.coordinator.poll(architect)).toolBlockReason).toContain("crew");
+  expect((await f.poll(architect)).toolBlockReason).toContain("crew");
   await f.admit(team.qa);
   const dev = await f.admit(team.devs[0]!);
   expect(f.store.snapshot().teams[0]?.state).toBe("ready");
@@ -533,7 +580,7 @@ test("a crew is atomic membership and cannot claim before every member binds", a
   expect(f.store.snapshot().teams).toHaveLength(1);
 });
 
-test("idle/done alerts reach manager and never settle a worker claim", async () => {
+test("idle lifecycle alerts reach the manager and never settle a worker claim", async () => {
   const f = fixture(8);
   const { manager } = await f.ready();
   const team = await f.delegate(manager, "event");
@@ -541,28 +588,10 @@ test("idle/done alerts reach manager and never settle a worker claim", async () 
   await f.admit(team.qa);
   await f.admit(team.devs[0]!);
   await f.coordinator.command(architect, { kind: "claim" });
-  const runtime = f.store.runtimeBindings().find((r) => r.employeeId === team.architect)!;
-  const index = f.observations.findIndex((o) => o.paneId === runtime.paneId);
-  f.observations[index] = { ...f.observations[index]!, state: "done", stateSequence: 2 };
-  await f.coordinator.tick();
-  expect(f.store.snapshot().messages.some((m) => m.recipient === "manager" && JSON.stringify(m.payload).includes('"state":"done"'))).toBe(true);
+  await f.poll(architect, { phase: "idle" });
+  expect(f.store.snapshot().messages.some((m) => m.recipient === "manager" && JSON.stringify(m.payload).includes('"state":"idle"'))).toBe(true);
   expect(f.store.snapshot().claims.find((c) => c.employeeId === team.architect)?.status).toBe("active");
   expect(f.store.snapshot().results).toHaveLength(0);
-});
-
-test("global lifecycle counter jumps are valid while sequence regression degrades supervision", async () => {
-  const f = fixture(8);
-  const { manager, pa } = await f.ready();
-  await f.coordinator.tick();
-  const runtime = f.store.runtimeBindings().find((r) => r.employeeId === pa)!;
-  const index = f.observations.findIndex((o) => o.paneId === runtime.paneId);
-  f.observations[index] = { ...f.observations[index]!, state: "done", stateSequence: 4 };
-  await f.coordinator.tick();
-  expect(f.store.snapshot().messages.some((m) => m.recipient === "manager" && JSON.stringify(m.payload).includes('"kind":"observation-gap"'))).toBe(false);
-  f.observations[index] = { ...f.observations[index]!, stateSequence: 2 };
-  await f.coordinator.tick();
-  expect(f.store.snapshot().messages.some((m) => m.recipient === "manager" && JSON.stringify(m.payload).includes('"kind":"observation-gap"'))).toBe(true);
-  expect(JSON.stringify(await f.coordinator.command(manager, { kind: "staff" }))).toContain("pa-offline");
 });
 
 test("an unadmitted launch that misses its deadline becomes a manager blocker", async () => {
@@ -580,8 +609,8 @@ test("heartbeats cannot disguise stale input and the PA does not block new work"
   await f.coordinator.command(manager, { kind: "receive", id: "stale", source: "interactive", raw: { text: "work", images: [] } });
   await f.coordinator.tick();
   f.advance(1300);
-  await f.coordinator.poll(manager);
-  await f.coordinator.poll(paConnection);
+  await f.poll(manager);
+  await f.poll(paConnection);
   await f.coordinator.tick();
   const staff = await f.coordinator.command(manager, { kind: "staff" });
   expect(JSON.stringify(staff)).toContain('"health":"ready"');
@@ -596,9 +625,10 @@ test("Unix endpoint derives authority from admission and rejects forged credenti
   const server = serveCoordinator({ coordinator: f.coordinator, socketPath: f.config.socketPath });
   servers.push(server);
   const source = f.store.runtimeBindings().find((r) => r.employeeId === "manager")!.source;
-  await expect(connectEmployee({ socketPath: f.config.socketPath, credential: "forged", nativeSession: f.config.managerFile, paneId: "w1:p1", source })).rejects.toThrow("403");
-  const client = await connectEmployee({ socketPath: f.config.socketPath, credential: "manager-secret", nativeSession: f.config.managerFile, paneId: "w1:p1", source });
-  expect((await client.poll()).projection).toContain("# Startup manager");
+  const identity = { nativeSession: f.config.managerFile, agentSessionId: f.config.managerSession, paneId: f.config.managerPaneId, pid: managerPid, source };
+  await expect(connectEmployee({ socketPath: f.config.socketPath, credential: "forged", ...identity })).rejects.toThrow("403");
+  const client = await connectEmployee({ socketPath: f.config.socketPath, credential: "manager-secret", ...identity });
+  expect((await client.poll(f.sample("manager"))).projection).toContain("# Startup manager");
   await expect(client.request({ kind: "claim", employeeId: "other" })).rejects.toThrow("400");
   client.close();
 });
@@ -614,12 +644,12 @@ test("manager input retains exact raw evidence and worker pane input cannot chan
   await expect(f.coordinator.command(paConnection, { kind: "hire", requestId: "bad-hire", role: "dev", additional: 1 })).rejects.toThrow("manager");
 });
 
-test("a disconnected PA is unhealthy even when its old terminal observation is still idle", async () => {
+test("a disconnected PA is unhealthy even when its old lifecycle sample is still present", async () => {
   const f = fixture(8);
   let { manager, pa } = await f.ready();
   f.advance(2100);
   manager = await f.admit("manager");
-  await f.coordinator.poll(manager);
+  await f.poll(manager);
   await f.coordinator.tick();
   expect(JSON.stringify(await f.coordinator.command(manager, { kind: "staff" }))).toContain("pa-offline");
   expect(f.store.runtimeBindings().find((r) => r.employeeId === pa)?.lastPoll).toBe(1000);
@@ -648,8 +678,9 @@ test("exact receipt replay does not count as new semantic progress", async () =>
 test("manager disappearance does not create PA duties", async () => {
   const f = fixture(8);
   const { pa } = await f.ready();
-  f.observations.splice(f.observations.findIndex((o) => o.paneId === "w1:p1"), 1);
+  f.terminal.exitProcess(managerPid);
   await f.coordinator.tick();
+  expect(f.store.snapshot().messages.some((m) => m.recipient === "manager" && JSON.stringify(m.payload).includes("manager-offline"))).toBe(true);
   expect(f.store.snapshot().messages.some((m) => m.recipient === pa && JSON.stringify(m.payload).includes("manager-offline"))).toBe(false);
 });
 
@@ -699,13 +730,13 @@ test("root turn admission reserves manager capacity and releases no work receipt
   await f.coordinator.command(manager, { kind: "begin_turn" });
   await f.coordinator.command(paConnection, { kind: "begin_turn" });
   await expect(f.coordinator.command(qa, { kind: "begin_turn" })).rejects.toThrow("capacity");
-  expect((await f.coordinator.poll(qa)).pendingMessageIds).toEqual([]);
+  expect((await f.poll(qa)).pendingMessageIds).toEqual([]);
   await f.coordinator.command(architect, { kind: "end_turn" });
   await f.coordinator.command(qa, { kind: "begin_turn" });
   expect(f.store.snapshot().results).toHaveLength(0);
 });
 
-test("a finished crew reuses its existing employee panes with fresh fenced assignment generations", async () => {
+test("a finished crew is not reused; the next delegation reserves new employees in new panes", async () => {
   const f = fixture(8);
   const { manager } = await f.ready();
   const first = await f.delegate(manager, "first");
@@ -718,17 +749,17 @@ test("a finished crew reuses its existing employee panes with fresh fenced assig
     await f.coordinator.command(connection!, { kind: "settle", claimId: claimed.claim.id, result: { id: `done-${id}`, kind: "completed", output: "done", checkpoint: null, outgoing: [] } });
   }
   await f.coordinator.command(manager, { kind: "finish", teamId: first.id, evidence: "all work resolved" });
+  const launched = f.launches.length;
   const second = await f.delegate(manager, "second");
+  const firstMembers = [first.architect, first.qa, ...first.devs];
+  const secondMembers = [second.architect, second.qa, ...second.devs];
   expect(second.id).not.toBe(first.id);
-  expect(second.architect).toBe(first.architect);
-  expect(second.qa).toBe(first.qa);
-  expect(second.devs).toEqual(first.devs);
-  expect(f.store.snapshot().employees).toHaveLength(5);
-  expect(f.observations).toHaveLength(5);
-  await expect(f.coordinator.command(dev, { kind: "claim" })).rejects.toThrow("generation");
-  await f.admit(second.architect);
-  await f.admit(second.qa);
-  await f.admit(second.devs[0]!);
+  expect(secondMembers.some((id) => firstMembers.includes(id))).toBe(false);
+  expect(f.store.snapshot().employees).toHaveLength(8);
+  const panes = secondMembers.map((id) => f.sample(id).paneId);
+  expect(new Set([...panes, ...firstMembers.map((id) => f.sample(id).paneId)]).size).toBe(6);
+  expect(f.launches.slice(launched).map((launch) => launch.near)).toEqual([undefined, panes[0], panes[0]]);
+  for (const id of secondMembers) await f.admit(id);
   expect(f.store.snapshot().teams.find((t) => t.id === second.id)?.state).toBe("ready");
 });
 
@@ -770,9 +801,8 @@ test("manager recovery fences a stranded unadmitted crew generation and admits a
   if (!old) throw new Error("Missing pending runtime");
   const oldManifest = manifestSchema.parse(JSON.parse(readFileSync(join(f.config.stateDirectory, "launches", `${old.launchId}.json`), "utf8")));
   f.store.updateRuntime({ ...old, state: "uncertain", error: "Startup outcome uncertain" });
-  const index = f.observations.findIndex((o) => o.paneId === old.paneId);
-  const [oldObservation] = f.observations.splice(index, 1);
-  if (!oldObservation?.nativeSession) throw new Error("Missing original root evidence");
+  if (old.paneId === null) throw new Error("Missing original pane");
+  f.terminal.markAbsent(old.paneId);
   await expect(f.coordinator.command(manager, { kind: "replace", employeeId: id, evidence: "Stopped original launch and verified absence" })).rejects.toThrow("recent");
   f.advance(2500);
   manager = await f.admit("manager");
@@ -783,7 +813,7 @@ test("manager recovery fences a stranded unadmitted crew generation and admits a
   expect(f.store.runtimeBindings().find((r) => r.launchId === old.launchId)?.state).toBe("abandoned");
   expect(f.store.snapshot().teams.find((t) => t.id === team.id)?.generations[id]).toBe(2);
   expect(f.store.runtimeAbandonments()[0]).toMatchObject({ launchId: old.launchId, generation: 1, nextGeneration: 2 });
-  await expect(f.coordinator.admit({ credential: oldManifest.credential, nativeSession: oldObservation.nativeSession, paneId: oldObservation.paneId, source: oldManifest.source })).rejects.toThrow("abandoned");
+  await expect(f.coordinator.admit({ credential: oldManifest.credential, nativeSession: join(f.root, "stranded.jsonl"), agentSessionId: "stranded", paneId: old.paneId, pid: 1, source: oldManifest.source })).rejects.toThrow("abandoned");
   expect(await f.coordinator.command(manager, { kind: "replace", employeeId: id, evidence: "Stopped original launch and verified absence" })).toEqual({ generation: 2 });
   expect(f.store.runtimeBindings().filter((r) => r.employeeId === id)).toHaveLength(2);
   await f.coordinator.command(manager, { kind: "activate", employeeIds: [id] });
@@ -793,7 +823,7 @@ test("manager recovery fences a stranded unadmitted crew generation and admits a
   expect(await f.coordinator.command(dev, { kind: "claim" })).toBeNull();
 });
 
-test("prepared recovery checks live launch alias and rejects the abandoned credential before successor preparation", async () => {
+test("prepared recovery abandons a never-spawned launch and rejects its credential before successor preparation", async () => {
   const f = fixture(8);
   let { manager } = await f.ready();
   const hire = z.object({ employees: z.array(z.object({ id: z.string() })) }).parse(await f.coordinator.command(manager, { kind: "hire", requestId: "prepared-recovery", role: "dev", additional: 1 }));
@@ -804,12 +834,12 @@ test("prepared recovery checks live launch alias and rejects the abandoned crede
   const oldManifest = manifestSchema.parse(JSON.parse(readFileSync(join(f.config.stateDirectory, "launches", `${old.launchId}.json`), "utf8")));
   f.advance(2500);
   manager = await f.admit("manager");
-  f.observations.push({ harness: "omp", name: `s-${old.launchId.replaceAll("-", "").slice(0, 28)}`, workspaceId: "w1", tabId: "w1:t99", paneId: "w1:p99", terminalId: "term99", nativeSession: "/stranded.jsonl", state: "working", stateSequence: 1, interactiveReady: false });
-  await expect(f.coordinator.command(manager, { kind: "replace", employeeId: id, evidence: "Verified unknown shell stopped" })).rejects.toThrow("live");
-  f.observations.pop();
-  f.store.abandonUnadmittedRuntime({ manager: f.store.managerBinding, employeeId: id, launchId: old.launchId, evidence: "Verified unknown shell stopped", verifiedAbsentAt: 2500, connectionDeadlineMs: 1000 });
-  await expect(f.coordinator.admit({ credential: oldManifest.credential, nativeSession: "/stranded.jsonl", paneId: "w1:p99", source: oldManifest.source })).rejects.toThrow("abandoned");
-  expect(await f.coordinator.command(manager, { kind: "replace", employeeId: id, evidence: "Verified unknown shell stopped" })).toEqual({ generation: 2 });
+  const launched = f.launches.length;
+  expect(await f.coordinator.command(manager, { kind: "replace", employeeId: id, evidence: "Verified the launch never spawned" })).toEqual({ generation: 2 });
+  expect(f.launches).toHaveLength(launched);
+  expect(f.store.runtimeBindings().find((r) => r.launchId === old.launchId)?.state).toBe("abandoned");
+  await expect(f.coordinator.admit({ credential: oldManifest.credential, nativeSession: join(f.root, "stranded.jsonl"), agentSessionId: "stranded", paneId: "p99", pid: 1, source: oldManifest.source })).rejects.toThrow("abandoned");
+  expect(await f.coordinator.command(manager, { kind: "replace", employeeId: id, evidence: "Verified the launch never spawned" })).toEqual({ generation: 2 });
   expect(f.store.runtimeBindings().findLast((r) => r.employeeId === id)).toMatchObject({ generation: 2, state: "prepared" });
 });
 
@@ -823,10 +853,10 @@ test("manager reconciliation restores crew inbox delivery without replaying unce
   const claimed = z.object({ claim: z.object({ id: z.string() }) }).parse(await f.coordinator.command(architect, { kind: "claim" }));
   await f.coordinator.command(architect, { kind: "settle", claimId: claimed.claim.id, result: { id: "uncertain-intake", kind: "uncertain", output: "Interrupted metadata operation", checkpoint: null, outgoing: [] } });
   await f.coordinator.command(manager, { kind: "send", cue: { id: "resume-cue", recipient: team.architect, kind: "answer", correlation: team.eventId, payload: "Preserved receipts verified; continue next work" } });
-  expect((await f.coordinator.poll(architect)).pendingMessageIds).toEqual([]);
+  expect((await f.poll(architect)).pendingMessageIds).toEqual([]);
   await f.coordinator.command(manager, { kind: "reconcile", claimId: claimed.claim.id, evidence: "Verified saved receipts; no mutation replay" });
   expect(f.store.snapshot().teams[0]?.state).toBe("waiting");
-  expect((await f.coordinator.poll(architect)).pendingMessageIds).toEqual(["resume-cue"]);
+  expect((await f.poll(architect)).pendingMessageIds).toEqual(["resume-cue"]);
   expect(f.store.snapshot().results).toHaveLength(1);
   await f.coordinator.command(manager, { kind: "reconcile", claimId: claimed.claim.id, evidence: "Verified saved receipts; no mutation replay" });
   await expect(f.coordinator.command(manager, { kind: "reconcile", claimId: claimed.claim.id, evidence: "Conflicting evidence" })).rejects.toThrow("conflicts");
@@ -841,8 +871,8 @@ test("manager and PA polling do not load full history or unrelated runtime bindi
   f.store.snapshot = () => { throw new Error("Global history must not be on the polling path"); };
   f.store.runtimeBindings = () => { throw new Error("Global runtime scan must not be on the manager/PA polling path"); };
   try {
-    expect((await f.coordinator.poll(manager)).projection).toContain("STARTUP_BINDING");
-    expect((await f.coordinator.poll(paConnection)).projection).toContain("STARTUP_BINDING");
+    expect((await f.poll(manager)).projection).toContain("STARTUP_BINDING");
+    expect((await f.poll(paConnection)).projection).toContain("STARTUP_BINDING");
   } finally { f.store.snapshot = snapshot; f.store.runtimeBindings = runtimes; }
 });
 
@@ -902,7 +932,7 @@ test("settlement recovery metadata crosses the real authenticated Unix transport
   servers.push(serveCoordinator({ coordinator: f.coordinator, socketPath: f.config.socketPath }));
   const runtime = f.store.employeeRuntime("manager", 1);
   if (!runtime) throw new Error("Missing manager runtime");
-  const client = await connectEmployee({ socketPath: f.config.socketPath, credential: f.config.managerCredential, nativeSession: f.config.managerFile, paneId: f.config.managerPaneId, source: runtime.source });
+  const client = await connectEmployee({ socketPath: f.config.socketPath, credential: f.config.managerCredential, nativeSession: f.config.managerFile, agentSessionId: f.config.managerSession, paneId: f.config.managerPaneId, pid: managerPid, source: runtime.source });
   try {
     const command = { kind: "settle", claimId: "mistyped", result: { id: "result", kind: "completed", output: "done", checkpoint: null, outgoing: [] } };
     await expect(client.request(command)).rejects.toMatchObject({ recovery: { code: "claim_not_found", retryable: false, action: expect.stringContaining("startup_settle {result}") }, repeated: false });
@@ -917,22 +947,23 @@ test("new ready work releases a no-claim retry latch without releasing an active
   servers.push(serveCoordinator({ coordinator: f.coordinator, socketPath: f.config.socketPath }));
   const runtime = f.store.employeeRuntime("manager", 1);
   if (!runtime) throw new Error("Missing manager runtime");
-  const client = await connectEmployee({ socketPath: f.config.socketPath, credential: f.config.managerCredential, nativeSession: f.config.managerFile, paneId: f.config.managerPaneId, source: runtime.source });
+  const client = await connectEmployee({ socketPath: f.config.socketPath, credential: f.config.managerCredential, nativeSession: f.config.managerFile, agentSessionId: f.config.managerSession, paneId: f.config.managerPaneId, pid: managerPid, source: runtime.source });
   try {
-    await client.poll();
+    const sample = f.sample("manager");
+    await client.poll(sample);
     const command = { kind: "settle", result: { id: "no-claim", kind: "completed", output: "done", checkpoint: null, outgoing: [] } };
     await expect(client.request(command)).rejects.toMatchObject({ recovery: { code: "no_active_claim" } });
     await expect(client.request(command)).rejects.toMatchObject({ repeated: true });
     f.store.sendCue({ sender: f.store.managerBinding, cue: { id: "new-work", recipient: "manager", kind: "report", correlation: "test", payload: null } });
-    await client.poll();
+    await client.poll(sample);
     expect(client.settlementBlock()).toBeNull();
     await client.request({ kind: "claim" });
-    await client.poll();
+    await client.poll(sample);
     const wrong = { ...command, claimId: "mistyped" };
     await expect(client.request(wrong)).rejects.toMatchObject({ recovery: { code: "claim_not_found" } });
     await expect(client.request(wrong)).rejects.toMatchObject({ repeated: true });
     f.store.sendCue({ sender: f.store.managerBinding, cue: { id: "unrelated-mail", recipient: "manager", kind: "report", correlation: "test", payload: null } });
-    await client.poll();
+    await client.poll(sample);
     expect(client.settlementBlock()).not.toBeNull();
   } finally { client.close(); }
 });
@@ -957,12 +988,12 @@ test("a completed item dev receives its exact pending review continuation until 
   await f.coordinator.command(architect, { kind: "item", request: { action: "assign", requestId: "assign-rework", itemId: "REWORK", expectedRevision: 1, employeeId: team.devs[0]!, evidence: "Implement rework" } });
   await f.coordinator.command(dev, { kind: "claim" });
   await f.coordinator.command(dev, { kind: "settle", result: { id: "rework-code-result", kind: "completed", output: { commit: "new-head" }, checkpoint: null, outgoing: [] } });
-  const pending = await f.coordinator.poll(dev);
+  const pending = await f.poll(dev);
   expect(pending.waitReason).toContain("startup_item review");
   expect(pending.projection).toContain('"resultId":"rework-code-result"');
   expect(pending.projection).toContain('"revision":2');
   await f.coordinator.command(manager, { kind: "item", request: { action: "decide", requestId: "block-rework", itemId: "REWORK", expectedRevision: 2, status: "BLOCKED", evidence: "Explicit scope decision" } });
-  expect((await f.coordinator.poll(dev)).waitReason).toBeNull();
+  expect((await f.poll(dev)).waitReason).toBeNull();
 });
 
 
@@ -975,13 +1006,13 @@ test("manager projection names the exact next prioritized claim and clears it wh
   const architect = await f.admit(team.architect);
   f.store.runtimeAlert({ id: "old-pane-notice", correlation: "next-proof", payload: { kind: "direct-pane-input", employeeId: team.architect } });
   await f.coordinator.command(architect, { kind: "send", cue: { id: "next-technical-proof", recipient: "manager", kind: "report", correlation: "next-proof", payload: "Current technical proof" } });
-  const poll = await f.coordinator.poll(manager);
+  const poll = await f.poll(manager);
   const line = poll.projection.split("\n").find((entry) => entry.startsWith("STARTUP_INBOX="));
   if (line === undefined) throw new Error("Missing inbox projection");
   expect(JSON.parse(line.slice("STARTUP_INBOX=".length))).toMatchObject({ selection: "priority", nextClaim: { tool: "startup_claim", arguments: {}, messageId: "next-technical-proof", kind: "report", sender: team.architect } });
   expect(poll.projection).toContain("no older administrative message must be consumed first");
   expect(await f.coordinator.command(manager, { kind: "claim" })).toHaveProperty("message.id", "next-technical-proof");
-  expect((await f.coordinator.poll(manager)).projection).toContain('"nextClaim":null');
+  expect((await f.poll(manager)).projection).toContain('"nextClaim":null');
 });
 
 test("historical lifecycle admin stays visible without waking or continuing the manager", async () => {
@@ -990,7 +1021,7 @@ test("historical lifecycle admin stays visible without waking or continuing the 
   let index = 0;
   while (f.store.claimNext({ employee: f.store.managerBinding }) !== null) f.store.settleClaim({ employee: f.store.managerBinding, result: { id: `drain-admin-${index++}`, kind: "completed", output: {}, checkpoint: null, outgoing: [] } });
   f.store.runtimeAlert({ id: "retained-admin-only", correlation: "old-runtime", payload: { kind: "runtime-observation", employeeId: "manager", state: "idle", sequence: 1, observedAt: 1 } });
-  const poll = await f.coordinator.poll(manager);
+  const poll = await f.poll(manager);
   expect(poll.pendingMessageIds).toEqual([]);
   expect(poll.waitReason).toBeNull();
   expect(poll.projection).toContain('"deferredMessageCount":1');
@@ -1009,7 +1040,7 @@ test("recovered presence is deferred while current failures and unknown alerts s
   f.store.runtimeAlert({ id: "unknown-alert", correlation: "unknown", payload: "legacy actionable report" });
   f.advance(1500);
   f.store.runtimeAlert({ id: "current-pa-offline", correlation: "pa", payload: { kind: "employee-offline", employeeId: pa, observedAt: 1400 } });
-  const poll = await f.coordinator.poll(manager);
+  const poll = await f.poll(manager);
   expect(poll.pendingMessageIds).toEqual(["current-pa-offline", "unknown-alert"]);
   expect(poll.waitReason).toContain("pending durable inbox");
   expect(poll.projection).toContain('"deferredMessageCount":3');
@@ -1024,7 +1055,7 @@ test("120 routine PA reports preserve supervision history without manager infere
   const binding = { employeeId: pa, generation: employee.generation, nativeHandle: employee.nativeHandle };
   for (let check = 0; check < 120; check += 1) {
     f.store.sendCue({ sender: binding, cue: { id: `routine-pa-check-${check}`, recipient: "manager", kind: "report", correlation: "manager-supervision", payload: { check, managerPresence: "online" } } });
-    const poll = await f.coordinator.poll(manager);
+    const poll = await f.poll(manager);
     expect(poll.pendingMessageIds).toEqual([]);
     expect(poll.waitReason).toBeNull();
   }
@@ -1033,20 +1064,20 @@ test("120 routine PA reports preserve supervision history without manager infere
 });
 
 
-test("a recovered manager disconnect creates a fresh alert episode without a Herdr state change", async () => {
+test("a recovered manager disconnect creates a fresh alert episode without a terminal state change", async () => {
   const f = fixture(8);
   let { manager, pa, paConnection } = await f.ready();
   f.advance(2200);
   paConnection = await f.admit(pa);
-  await f.coordinator.poll(paConnection);
+  await f.poll(paConnection);
   await f.coordinator.tick();
   f.advance(2300);
   manager = await f.admit("manager");
-  await f.coordinator.poll(manager);
+  await f.poll(manager);
   expect(f.store.employeeView("manager").messages.some((message) => JSON.stringify(message.payload).includes('"kind":"manager-offline"'))).toBe(false);
   f.advance(3500);
   paConnection = await f.admit(pa);
-  await f.coordinator.poll(paConnection);
+  await f.poll(paConnection);
   await f.coordinator.tick();
   const episodes = f.store.snapshot().messages.filter((message) => message.recipient === "manager" && JSON.stringify(message.payload).includes('"kind":"manager-offline"'));
   expect(episodes).toHaveLength(2);
@@ -1054,33 +1085,33 @@ test("a recovered manager disconnect creates a fresh alert episode without a Her
 });
 
 
-test("fresh control polling does not hide a missing worker Herdr session", async () => {
+test("fresh control polling does not hide a missing worker process", async () => {
   const f = fixture(8);
   const { manager, pa, paConnection } = await f.ready();
-  f.observations.splice(f.observations.findIndex((observation) => observation.paneId === f.store.employeeRuntime(pa, 1)?.paneId), 1);
+  f.terminal.exitProcess(f.sample(pa).pid);
   f.advance(1200);
   await f.coordinator.tick();
   f.advance(1300);
-  await f.coordinator.poll(paConnection);
-  const poll = await f.coordinator.poll(manager);
-  expect(poll.pendingMessageIds.some((id) => id.startsWith("offline-"))).toBe(true);
+  await expect(f.poll(paConnection)).rejects.toThrow("not admitted");
+  const poll = await f.poll(manager);
+  expect(poll.pendingMessageIds.some((id) => id.startsWith(`supervision-observation-${pa}-`))).toBe(true);
 });
 
-test("manager Herdr presence loss stays actionable until observation recovers", async () => {
+test("manager presence loss stays actionable until the manager process recovers", async () => {
   const f = fixture(8);
-  const { manager, paConnection } = await f.ready();
-  const observation = f.observations.shift();
-  if (observation === undefined) throw new Error("Manager fixture missing");
+  const { paConnection } = await f.ready();
+  f.terminal.exitProcess(managerPid);
   f.advance(1200);
-  await f.coordinator.poll(manager);
-  await f.coordinator.poll(paConnection);
+  await f.poll(paConnection);
   await f.coordinator.tick();
   f.advance(1300);
-  expect((await f.coordinator.poll(manager)).pendingMessageIds.some((id) => id.startsWith("manager-offline-"))).toBe(true);
-  f.observations.unshift(observation);
+  expect(f.store.employeeView("manager").messages.some((message) => message.id.startsWith("manager-offline-"))).toBe(true);
+  f.terminal.addProcess(managerPid, null);
   f.advance(1400);
+  const manager = await f.admit("manager");
+  await f.poll(manager);
   await f.coordinator.tick();
-  expect((await f.coordinator.poll(manager)).pendingMessageIds.some((id) => id.startsWith("manager-offline-"))).toBe(false);
+  expect((await f.poll(manager)).pendingMessageIds.some((id) => id.startsWith("manager-offline-"))).toBe(false);
 });
 
 function storeProof(path: string): { revision: number; expires: number; inputs: readonly { id: string; payload: string }[] } {
@@ -1121,16 +1152,16 @@ test("host status is read-only and distinguishes startup states", async () => {
   expect(offline.reasons).toContain("manager-poll");
   manager = await f.admit("manager");
   paConnection = await f.admit(pa);
-  await f.coordinator.poll(manager);
-  await f.coordinator.poll(paConnection);
+  await f.poll(manager);
+  await f.poll(paConnection);
   await f.coordinator.tick();
   const paClaim = await f.coordinator.command(paConnection, { kind: "claim" });
   if (paClaim !== null) await f.coordinator.command(paConnection, { kind: "settle", result: { id: "pa-fresh", kind: "completed", output: "checked", checkpoint: null, outgoing: [{ id: "pa-fresh-report", recipient: "manager", kind: "report", correlation: "manager-supervision", payload: { ok: true } }] } });
   f.advance(4000);
   manager = await f.admit("manager");
   paConnection = await f.admit(pa);
-  await f.coordinator.poll(manager);
-  await f.coordinator.poll(paConnection);
+  await f.poll(manager);
+  await f.poll(paConnection);
   const stale = hostStatusSchema.parse(f.coordinator.hostStatus({}));
   expect(stale.state).toBe("stale");
   expect(stale.reasons).toContain("supervision-freshness");
@@ -1226,10 +1257,10 @@ test("legacy employees retain model roles while the optional PA uses the profile
   const { manager } = await f.ready();
   const team = await f.delegate(manager, "model-roles");
   const launched = f.launches.map((launch) => {
-    const binding = f.store.runtimeBindings().find((r) => launch.name === `s-${r.launchId.replaceAll("-", "").slice(0, 28)}`);
+    const binding = f.store.runtimeBindings().find((r) => r.launchId === launch.key);
     const employee = f.store.snapshot().employees.find((e) => e.id === binding?.employeeId);
-    const modelIndex = launch.args.indexOf("--model");
-    return { role: employee?.role, model: modelIndex < 0 ? null : launch.args[modelIndex + 1] };
+    const modelIndex = launch.argv.indexOf("--model");
+    return { role: employee?.role, model: modelIndex < 0 ? null : launch.argv[modelIndex + 1] };
   });
   expect(launched.map((l) => l.role).sort()).toEqual(["architect", "dev", "pa", "qa"]);
   expect(Object.fromEntries(launched.map((l) => [l.role, l.model]))).toEqual({ pa: null, architect: "@plan", dev: "@slow", qa: "@advisor" });
@@ -1241,11 +1272,11 @@ test("a saved model request replaces the bound OMP model role for that launch", 
   f.setRoleSettings("qa", "omp", "openai/gpt-5.2", null);
   const { manager } = await f.ready();
   await f.delegate(manager, "model-override");
-  const models = f.launches.flatMap((launch) => launch.args.flatMap((arg, index) => arg === "--model" ? [launch.args[index + 1]] : []));
+  const models = f.launches.flatMap((launch) => launch.argv.flatMap((arg, index) => arg === "--model" ? [launch.argv[index + 1]] : []));
   expect(models.sort()).toEqual(["@plan", "@slow", "openai/gpt-5.2"]);
 });
 
-test("Claude employees launch with an assigned session, prompt suffix and shared hook files only", async () => {
+test("Claude employees launch with an assigned session, prompt suffix and shared files only", async () => {
   const f = harnessFixture(8, "claude");
   const { pa } = await f.ready();
   const saved = f.store.runtimeBindings().find((r) => r.employeeId === pa);
@@ -1254,8 +1285,11 @@ test("Claude employees launch with an assigned session, prompt suffix and shared
   const promptFile = join(launches, `${saved.launchId}.prompt.md`);
   const shared = join(f.config.startupRoot, "startup", "claude");
   const name = `s-${saved.launchId.replaceAll("-", "").slice(0, 28)}`;
-  expect(f.launches).toEqual([{ harness: "claude", paneId: saved.paneId, name, args: ["--session-id", saved.launchId, "--append-system-prompt-file", promptFile, "--settings", join(shared, "settings.json"), "--mcp-config", join(shared, "mcp.json"), "-n", name] }]);
-  expect(f.layouts).toEqual([{ JP_SKILLS_HOME: f.config.skillsHome, STARTUP_ROOT: f.config.startupRoot, STARTUP_V7_MANIFEST: join(launches, `${saved.launchId}.json`), CLAUDE_CONFIG_DIR: f.config.startupRoot }]);
+  expect(f.launches).toEqual([{
+    key: saved.launchId, cwd: f.config.boundRoot, label: "test manager PA",
+    argv: ["claude", "--session-id", saved.launchId, "--append-system-prompt-file", promptFile, "--settings", join(shared, "settings.json"), "--mcp-config", join(shared, "mcp.json"), "-n", name],
+    env: { JP_SKILLS_HOME: f.config.skillsHome, STARTUP_ROOT: f.config.startupRoot, STARTUP_V7_MANIFEST: join(launches, `${saved.launchId}.json`), CLAUDE_CONFIG_DIR: f.config.startupRoot },
+  }]);
   expect(readFileSync(promptFile, "utf8")).toBe(profileText(loadProfile({ skillsRoot: f.config.skillsRoot, role: "pa", employeeId: pa, generation: saved.generation })));
   expect(statSync(promptFile).mode & 0o777).toBe(0o600);
   expect(existsSync(join(launches, `${saved.launchId}.ts`))).toBe(false);
@@ -1273,64 +1307,35 @@ test("Claude crew panes carry only the manifest and admit by assigned session wi
     expect(launched?.nativeSession).toBe(launched?.launchId);
     await f.admit(id);
   }
-  expect(f.layouts.slice(1).every((env) => env.STARTUP_ROOT === f.config.startupRoot && env.CLAUDE_CONFIG_DIR === f.config.startupRoot && env.JP_SKILLS_HOME === f.config.skillsHome)).toBe(true);
-  expect(f.layouts).toHaveLength(4);
-  expect(f.launches.every((launch) => launch.args[0] === "--session-id" && launch.args[1] !== undefined && f.store.runtimeBindings().some((r) => r.launchId === launch.args[1] && r.state === "ready"))).toBe(true);
+  expect(f.launches.slice(1).every((launch) => launch.env.STARTUP_ROOT === f.config.startupRoot && launch.env.CLAUDE_CONFIG_DIR === f.config.startupRoot && launch.env.JP_SKILLS_HOME === f.config.skillsHome)).toBe(true);
+  expect(f.launches).toHaveLength(4);
+  expect(f.launches.every((launch) => launch.argv[0] === "claude" && launch.argv[1] === "--session-id" && launch.argv[2] === launch.key && f.store.runtimeBindings().some((r) => r.launchId === launch.key && r.state === "ready"))).toBe(true);
 });
 
-test("Claude admission waits for the assigned session and refuses a mismatched one", async () => {
+test("Claude admission refuses a session other than the assigned one", async () => {
   const f = harnessFixture(8, "claude");
   await f.coordinator.start();
-  const manager = await f.coordinator.admit({ credential: "manager-secret", nativeSession: "manager-session", paneId: "w1:p1", source: f.store.runtimeBindings().find((r) => r.employeeId === "manager")!.source });
-  await f.coordinator.command(manager.connection, { kind: "ensure_pa" });
+  const manager = await f.admit("manager");
+  await f.coordinator.command(manager, { kind: "ensure_pa" });
   const saved = f.store.runtimeBindings().find((r) => r.employeeId !== "manager");
   if (!saved?.paneId) throw new Error("Missing PA launch");
   const manifest = manifestSchema.parse(JSON.parse(readFileSync(join(f.config.stateDirectory, "launches", `${saved.launchId}.json`), "utf8")));
-  const observation = f.observations.find((o) => o.paneId === saved.paneId)!;
-  f.observations.splice(f.observations.indexOf(observation), 1, { ...observation, nativeSession: "stale-session" });
-  const request = { credential: manifest.credential, paneId: saved.paneId, source: manifest.source };
-  await expect(f.coordinator.admit({ ...request, nativeSession: saved.launchId })).rejects.toThrow("has not reported its native Claude session yet");
-  await expect(f.coordinator.admit({ ...request, nativeSession: "stale-session" })).rejects.toThrow("does not match the saved launch");
+  const request = { credential: manifest.credential, paneId: saved.paneId, pid: f.sample(saved.employeeId).pid, source: manifest.source };
+  await expect(f.coordinator.admit({ ...request, nativeSession: "stale-session", agentSessionId: "stale-session" })).rejects.toThrow("does not match the saved launch");
+  await expect(f.coordinator.admit({ ...request, nativeSession: saved.launchId, agentSessionId: "stale-session" })).rejects.toThrow("Native Claude session conflicts");
   expect(f.store.runtimeBindings().find((r) => r.launchId === saved.launchId)?.state).toBe("starting");
-  f.observations.splice(f.observations.indexOf(f.observations.find((o) => o.paneId === saved.paneId)!), 1, observation);
-  await expect(f.coordinator.admit({ ...request, nativeSession: saved.launchId })).resolves.toHaveProperty("connection");
-  await expect(f.coordinator.admit({ credential: "manager-secret", nativeSession: "other-manager", paneId: "w1:p1", source: manifest.source })).rejects.toThrow();
+  await expect(f.coordinator.admit({ ...request, nativeSession: saved.launchId, agentSessionId: saved.launchId })).resolves.toHaveProperty("connection");
+  await expect(f.coordinator.admit({ credential: "manager-secret", nativeSession: "other-manager", agentSessionId: "other-manager", paneId: f.config.managerPaneId, pid: managerPid, source: manifest.source })).rejects.toThrow();
 });
 
-test("Claude manager start matches its saved session rather than its transcript path", async () => {
+test("Claude manager admission matches its saved session rather than its transcript path", async () => {
   const f = harnessFixture(8, "claude");
-  const reported = f.observations[0]!;
-  f.observations.splice(0, 1, { ...reported, nativeSession: f.config.managerFile });
-  await expect(f.coordinator.start()).rejects.toThrow("Manager pane");
+  await f.coordinator.start();
+  const source = f.store.runtimeBindings().find((r) => r.employeeId === "manager")!.source;
+  const request = { credential: f.config.managerCredential, paneId: f.config.managerPaneId, pid: managerPid, source };
+  await expect(f.coordinator.admit({ ...request, nativeSession: f.config.managerFile, agentSessionId: f.config.managerSession })).rejects.toThrow("does not match the saved launch");
   expect(f.launches).toHaveLength(0);
-  f.observations.splice(0, 1, reported);
-  const manager = await f.ready();
-  expect(manager.manager).toBeString();
-});
-
-test("Claude crew reuse keeps each prior process session", async () => {
-  const f = harnessFixture(8, "claude");
-  const { manager } = await f.ready();
-  const first = await f.delegate(manager, "first");
-  const connections = new Map<string, string>();
-  for (const id of [first.architect, first.qa, ...first.devs]) connections.set(id, await f.admit(id));
-  const sessions = new Map(f.store.runtimeBindings().filter((r) => connections.has(r.employeeId)).map((r) => [r.employeeId, r.nativeSession]));
-  for (const [id, connection] of connections) {
-    const claimed = z.object({ claim: z.object({ id: z.string() }) }).parse(await f.coordinator.command(connection, { kind: "claim" }));
-    if (id === first.architect) await f.coordinator.command(connection, { kind: "capture", capture: { captureId: "empty-capture", eventId: "first", rows: [], receipt: "no tasks" } });
-    await f.coordinator.command(connection, { kind: "settle", claimId: claimed.claim.id, result: { id: `done-${id}`, kind: "completed", output: "done", checkpoint: null, outgoing: [] } });
-  }
-  await f.coordinator.command(manager, { kind: "finish", teamId: first.id, evidence: "all work resolved" });
-  const launched = f.launches.length;
-  const second = await f.delegate(manager, "second");
-  expect(second.architect).toBe(first.architect);
-  expect(f.launches).toHaveLength(launched);
-  for (const id of connections.keys()) {
-    const reused = f.store.runtimeBindings().findLast((r) => r.employeeId === id);
-    expect(reused?.nativeSession).toBe(sessions.get(id)!);
-    expect(reused?.launchId).not.toBe(sessions.get(id)!);
-    await f.admit(id);
-  }
+  await expect(f.coordinator.admit({ ...request, nativeSession: f.config.managerSession, agentSessionId: f.config.managerSession })).resolves.toHaveProperty("connection");
 });
 
 for (const kind of ["question", "uncertain"] as const) test(`a crew-ready notice settled as ${kind} never blocks the member's later item assignment`, async () => {
@@ -1399,7 +1404,7 @@ test("a background crew launch failure is saved as manager alerts and leaves unl
   const f = fixture(8);
   const { manager } = await f.ready();
   await f.coordinator.command(manager, { kind: "intake", eventId: "broken-crew", input: "work", amendItemIds: [] });
-  f.failLayout(new Error("ambiguous create response"));
+  f.terminal.failNextSpawn({ uncertain: true, message: "ambiguous create response" });
   const team = z.object({ id: z.string(), architect: z.string(), qa: z.string(), devs: z.array(z.string()) }).parse(await f.coordinator.command(manager, { kind: "delegate", eventId: "broken-crew", developers: 1 }));
   await f.coordinator.launching();
   const runtime = (id: string) => f.store.runtimeBindings().findLast((r) => r.employeeId === id);
@@ -1416,34 +1421,34 @@ test("re-admission revokes the prior launch connection before another command or
   const f = fixture(8);
   const { pa, paConnection } = await f.ready();
   const next = await f.admit(pa);
-  await expect(f.coordinator.poll(next)).resolves.toHaveProperty("projection");
+  await expect(f.poll(next)).resolves.toHaveProperty("projection");
   await expect(f.coordinator.command(paConnection, { kind: "claim" })).rejects.toThrow("connection");
   const runtime = f.store.runtimeBindings().findLast((entry) => entry.employeeId === pa)!;
-  await expect(f.coordinator.poll(paConnection, { status: "unavailable", reason: "omp_session_api_unavailable", nativeSession: runtime.nativeSession!, agentSessionId: `s-${runtime.launchId.replaceAll("-", "").slice(0, 28)}`, observedAt: 900000 })).rejects.toThrow("connection");
+  await expect(f.poll(paConnection, { report: { status: "unavailable", reason: "omp_session_api_unavailable", nativeSession: runtime.nativeSession!, agentSessionId: `s-${runtime.launchId.replaceAll("-", "").slice(0, 28)}`, observedAt: 900000 }, sequence: 1 })).rejects.toThrow("connection");
 });
 
 test("an older delayed admission cannot supersede a newer admission", async () => {
   const f = fixture(8);
   const { pa } = await f.ready();
   const barrier = Promise.withResolvers<void>();
-  f.delayObservation(barrier.promise);
+  f.delayOwnership(barrier.promise);
   const old = f.admit(pa);
-  f.delayObservation(Promise.resolve());
+  f.delayOwnership(Promise.resolve());
   const latest = await f.admit(pa);
   barrier.resolve();
   await expect(old).rejects.toThrow("admission");
-  await expect(f.coordinator.poll(latest)).resolves.toHaveProperty("projection");
+  await expect(f.poll(latest)).resolves.toHaveProperty("projection");
 });
 
-test("a replaced connection cannot commit delegation after an awaited observation", async () => {
+test("a replaced connection cannot commit delegation after an awaited ownership proof", async () => {
   const f = fixture(8);
   const { manager } = await f.ready();
   await f.coordinator.command(manager, { kind: "intake", eventId: "stale-delegate", input: "work", amendItemIds: [] });
   const barrier = Promise.withResolvers<void>();
-  f.delayObservation(barrier.promise);
+  f.delayOwnership(barrier.promise);
   const pending = f.coordinator.command(manager, { kind: "delegate", eventId: "stale-delegate", developers: 1 });
   await Bun.sleep(1);
-  f.delayObservation(Promise.resolve());
+  f.delayOwnership(Promise.resolve());
   await f.admit("manager");
   barrier.resolve();
   await expect(pending).rejects.toThrow("connection");
@@ -1457,11 +1462,12 @@ test("closing the admission HTTP channel revokes the bearer and current settings
   const manifest = manifestSchema.parse(JSON.parse(readFileSync(join(f.config.startupRoot, "launches", `${saved.launchId}.json`), "utf8")));
   servers.push(serveCoordinator({ coordinator: f.coordinator, socketPath: f.config.socketPath }));
   const channel = new WebSocket(`ws+unix://${f.config.socketPath}:/admit`);
-  const receipt = await new Promise<{ connection: string }>((resolve) => {
-    channel.onopen = (): void => { channel.send(JSON.stringify({ credential: manifest.credential, nativeSession: saved.nativeSession, paneId: saved.paneId, source: manifest.source, agentSessionId: `s-${saved.launchId.replaceAll("-", "").slice(0, 28)}` })); };
-    channel.onmessage = (event): void => { resolve(z.object({ connection: z.string() }).parse(JSON.parse(String(event.data)))); };
+  const receipt = await new Promise<{ connection: string; lifecycleSequence: number }>((resolve) => {
+    channel.onopen = (): void => { channel.send(JSON.stringify({ credential: manifest.credential, nativeSession: saved.nativeSession, paneId: saved.paneId, pid: f.sample(pa).pid, source: manifest.source, agentSessionId: `s-${saved.launchId.replaceAll("-", "").slice(0, 28)}` })); };
+    channel.onmessage = (event): void => { resolve(z.object({ connection: z.string(), lifecycleSequence: z.number() }).parse(JSON.parse(String(event.data)))); };
   });
-  await f.coordinator.poll(receipt.connection, { status: "unavailable", reason: "omp_session_api_unavailable", nativeSession: saved.nativeSession!, agentSessionId: `s-${saved.launchId.replaceAll("-", "").slice(0, 28)}`, observedAt: 1000 }, 1);
+  f.track(receipt.connection, pa, receipt.lifecycleSequence);
+  await f.poll(receipt.connection, { report: { status: "unavailable", reason: "omp_session_api_unavailable", nativeSession: saved.nativeSession!, agentSessionId: `s-${saved.launchId.replaceAll("-", "").slice(0, 28)}`, observedAt: 1000 }, sequence: 1 });
   channel.close();
   await Bun.sleep(30);
   await expect(f.coordinator.command(receipt.connection, { kind: "claim" })).rejects.toThrow("connection");
@@ -1474,29 +1480,29 @@ test("settings sequences fence conflicts and old epochs regardless of future cli
   const { manager, pa, paConnection } = await f.ready();
   const saved = f.store.runtimeBindings().findLast((entry) => entry.employeeId === pa)!;
   const report = { status: "available" as const, nativeSession: saved.nativeSession!, agentSessionId: `s-${saved.launchId.replaceAll("-", "").slice(0, 28)}`, observedAt: 999999999, model: { provider: "p", id: "m", name: "M" }, availableModels: [{ provider: "p", id: "m", name: "M" }], configuredEffort: "high", effectiveEffort: "high", availableEfforts: ["high"] };
-  await f.coordinator.poll(paConnection, report, 1);
+  await f.poll(paConnection, { report, sequence: 1 });
   expect(f.store.effectiveRoleSettings(pa, saved.generation)?.observedAt).toBe(1000);
-  await expect(f.coordinator.poll(paConnection, { ...report, effectiveEffort: "low" }, 1)).rejects.toThrow("sequence");
+  await expect(f.poll(paConnection, { report: { ...report, effectiveEffort: "low" }, sequence: 1 })).rejects.toThrow("sequence");
   const latest = await f.admit(pa);
   const status = await f.coordinator.command(manager, { kind: "staff" });
   const rows = z.object({ runtime: z.array(z.object({ employeeId: z.string(), effectiveSettings: z.object({ status: z.string() }) })) }).parse(status).runtime;
   expect(rows.find((entry) => entry.employeeId === pa)?.effectiveSettings.status).toBe("unavailable");
-  await expect(f.coordinator.poll(paConnection, report, 999)).rejects.toThrow("connection");
-  await f.coordinator.poll(latest, { ...report, observedAt: 1 }, 1);
+  await expect(f.poll(paConnection, { report, sequence: 999 })).rejects.toThrow("connection");
+  await f.poll(latest, { report: { ...report, observedAt: 1 }, sequence: 1 });
   expect(f.store.effectiveRoleSettings(pa, saved.generation)).toMatchObject({ status: "available", sampleSequence: 1, observedAt: 1000 });
   f.coordinator.revoke(latest);
-  await expect(f.coordinator.poll(latest, report, 2)).rejects.toThrow("connection");
+  await expect(f.poll(latest, { report, sequence: 2 })).rejects.toThrow("connection");
 });
 
-test("cancelled admission during native observation cannot install authority or refresh presence", async () => {
+test("cancelled admission during the ownership proof cannot install authority or refresh presence", async () => {
   const f = fixture(8);
   const { pa } = await f.ready();
   const saved = f.store.runtimeBindings().findLast((entry) => entry.employeeId === pa)!;
   const manifest = manifestSchema.parse(JSON.parse(readFileSync(join(f.config.startupRoot, "launches", `${saved.launchId}.json`), "utf8")));
   const barrier = Promise.withResolvers<void>();
-  f.delayObservation(barrier.promise);
+  f.delayOwnership(barrier.promise);
   const abort = new AbortController();
-  const pending = f.coordinator.admit({ credential: manifest.credential, nativeSession: saved.nativeSession!, paneId: saved.paneId!, source: manifest.source }, abort.signal);
+  const pending = f.coordinator.admit({ credential: manifest.credential, nativeSession: saved.nativeSession!, agentSessionId: `s-${saved.launchId.replaceAll("-", "").slice(0, 28)}`, paneId: saved.paneId!, pid: f.sample(pa).pid, source: manifest.source }, abort.signal);
   abort.abort();
   barrier.resolve();
   await expect(pending).rejects.toThrow("disconnected before commit");
@@ -1529,7 +1535,7 @@ for (const status of ["available", "unavailable"] as const) {
     const report = status === "available"
       ? { ...identity, status, model: { provider: "p", id: "m", name: "M" }, availableModels: [{ provider: "p", id: "m", name: "M" }], configuredEffort: "high", effectiveEffort: "high", availableEfforts: ["high"] }
       : { ...identity, status, reason: "omp_session_api_unavailable" as const };
-    await f.coordinator.poll(paConnection, report, 1);
+    await f.poll(paConnection, { report, sequence: 1 });
     expect(f.store.effectiveRoleSettings(pa, saved.generation)?.observedAt).toBe(f.store.runtimeCapability(pa, saved.generation)?.observedAt);
   });
 }
@@ -1546,12 +1552,12 @@ test("two Startup owners launch OMP on their own profiles without sharing owner 
   const second = fixture(8);
   (second.config as { profile: string }).profile = "work";
   await first.ready(); await second.ready();
-  const firstEnv = first.layouts.find((env) => env.OMP_PROFILE !== undefined)!;
-  const secondEnv = second.layouts.find((env) => env.OMP_PROFILE !== undefined)!;
+  const firstEnv = first.launches.map((launch) => launch.env).find((env) => env.OMP_PROFILE !== undefined)!;
+  const secondEnv = second.launches.map((launch) => launch.env).find((env) => env.OMP_PROFILE !== undefined)!;
   expect(firstEnv.OMP_PROFILE).toBe("default");
   expect(secondEnv.OMP_PROFILE).toBe("work");
-  expect([...first.launches, ...second.launches].every((launch) => !launch.args.includes("--profile"))).toBe(true);
-  expect([...first.layouts, ...second.layouts].every((env) => env.PI_CODING_AGENT_DIR === undefined && env.PI_PROFILE === undefined)).toBe(true);
+  expect([...first.launches, ...second.launches].every((launch) => !launch.argv.includes("--profile"))).toBe(true);
+  expect([...first.launches, ...second.launches].every((launch) => launch.env.PI_CODING_AGENT_DIR === undefined && launch.env.PI_PROFILE === undefined)).toBe(true);
   expect(firstEnv.STARTUP_ROOT).not.toBe(secondEnv.STARTUP_ROOT);
   expect(firstEnv.STARTUP_V7_MANIFEST).not.toBe(secondEnv.STARTUP_V7_MANIFEST);
 });
@@ -1578,7 +1584,7 @@ test("manager admission retains the prelaunch selection after a later settings a
   expect(f.store.runtimeBindings().find((row) => row.employeeId === "manager")?.settings).toEqual(settings);
 });
 
-for (const initialHarness of ["omp", "claude"] as const) for (const change of ["harness", "model-effort"] as const) test(`${initialHarness} crew reuse excludes changed ${change} selections without rewriting native provenance`, async () => {
+for (const initialHarness of ["omp", "claude"] as const) for (const change of ["harness", "model-effort"] as const) test(`${initialHarness} crew after changed ${change} selections launches fresh employees without rewriting native provenance`, async () => {
   const f = harnessFixture(8, initialHarness);
   const { manager } = await f.ready();
   const first = await f.delegate(manager, "original-settings");
@@ -1606,29 +1612,23 @@ for (const initialHarness of ["omp", "claude"] as const) for (const change of ["
   expect(f.store.snapshot().teams.find((team) => team.id === second.id)?.state).toBe("ready");
 });
 
-for (const role of ["pa", "dev"] as const) for (const missing of ["trust", "hook", "registration"] as const) test(`Claude ${role} refuses missing ${missing} before any employee layout or start`, async () => {
+for (const role of ["pa", "dev"] as const) test(`Claude ${role} refuses missing trust before any employee spawn`, async () => {
   const f = fixture(8);
   const ready = role === "dev" ? await f.ready() : null;
   f.setRoleSettings(role, "claude", "sonnet", "high");
-  if (missing === "trust") rmSync(join(f.config.startupRoot, ".claude.json"));
-  else if (missing === "hook") rmSync(join(f.config.startupRoot, "hooks", "herdr-agent-state.sh"));
-  else writeFileSync(join(f.config.startupRoot, "settings.json"), JSON.stringify({ hooks: {} }), { mode: 0o600 });
-  const layouts = f.layouts.length;
+  rmSync(join(f.config.startupRoot, ".claude.json"));
   const launches = f.launches.length;
-  await expect(role === "pa" ? f.ready() : f.delegate(ready!.manager, `missing-${missing}`)).rejects.toThrow(missing === "trust" ? "trust" : "integration");
+  await expect(role === "pa" ? f.ready() : f.delegate(ready!.manager, "missing-trust")).rejects.toThrow("trust");
   await f.coordinator.launching();
-  expect(f.layouts).toHaveLength(layouts);
   expect(f.launches).toHaveLength(launches);
 });
 
 test("OMP-only employees remain independent of Claude readiness", async () => {
   const f = fixture(8);
   rmSync(join(f.config.startupRoot, ".claude.json"));
-  rmSync(join(f.config.startupRoot, "hooks"), { recursive: true });
-  rmSync(join(f.config.startupRoot, "settings.json"));
   const { manager } = await f.ready();
   await f.delegate(manager, "omp-independent");
-  expect(f.launches.map((launch) => launch.harness)).toEqual(["omp", "omp", "omp", "omp"]);
+  expect(f.launches.map((launch) => launch.argv[0])).toEqual(["omp", "omp", "omp", "omp"]);
 });
 
 for (const harness of ["omp", "claude"] as const) test(`association read preserves admitted ${harness} native identity and redacts credentials`, async () => {
@@ -1637,91 +1637,75 @@ for (const harness of ["omp", "claude"] as const) test(`association read preserv
   const nativeSession = harness === "omp" ? f.config.managerFile : f.config.managerSession;
   const before = f.store.snapshot();
   const page = f.coordinator.hostAssociations({ after: null, limit: 64 });
-  expect(page).toMatchObject({ herdrSession: "fixture-herdr", rows: expect.arrayContaining([{ employeeId: "manager", role: "manager", generation: 1, status: "current", launchId: expect.any(String), harness, nativeSession, terminalId: "term1", source: expect.any(Object), lastSeen: 1000, lastPoll: 1000 }]) });
+  expect(page).toMatchObject({ terminal: "fake", rows: expect.arrayContaining([{ employeeId: "manager", role: "manager", generation: 1, status: "current", launchId: expect.any(String), harness, nativeSession, paneId: f.config.managerPaneId, source: expect.any(Object), lastSeen: 1000, lastPoll: 1000 }]) });
   expect(f.store.snapshot()).toEqual(before);
   expect(JSON.stringify(page)).not.toMatch(/manager-secret|credentialDigest|connectionEpoch|bootId/);
 });
 
-test("Tern admission fences allocation, process identity and lifecycle checkpoints", async () => {
+test("admission fences allocation, process identity and lifecycle checkpoints", async () => {
   const f = fixture(8);
   const barrier = Promise.withResolvers<void>();
-  const entered = Promise.withResolvers<void>();
-  let alive = true;
-  let clock = 1000;
-  let blockAbsent = false;
-  let processAbsent = false;
-  let inspectFailed = false;
-  let creates = 0;
-  const tern: TernRuntime = {
-    check: async () => {},
-    createTab: async () => { creates += 1; entered.resolve(); await barrier.promise; return { sessionId: "1", tabId: "2", blockId: "3" }; },
-    split: async () => { throw new Error("unexpected split"); },
-    process: async ({ blockId }) => ({ pane: blockId, child: null, group: null, foreground: null }),
-    isAbsent: async () => { if (inspectFailed) throw new Error("Tern inspect unavailable"); return blockAbsent; },
-    isProcessAbsent: async () => processAbsent,
-    ownsProcess: async ({ blockId, pid }) => (blockId === "1" && pid === 101) || (alive && blockId === "3" && pid === 103),
-  };
-  const { herdrSession: _herdrSession, herdrIntegration: _herdrIntegration, ...common } = f.config;
-  const config = { ...common, backend: "tern" as const, ternSession: "1", ternWindow: "", ternBinary: "tern", ternSocket: "/tmp/tern.sock", managerPaneId: "1", managerPid: 101 };
-  const coordinator = openCoordinator({ store: f.store, tern, config, now: () => clock });
-  await coordinator.start();
-  const reservedManager = f.store.runtimeBindings().find((entry) => entry.employeeId === "manager");
-  if (!reservedManager) throw new Error("missing manager reservation");
-  const earlyManager = await coordinator.admit({ credential: config.managerCredential, source: reservedManager.source, nativeSession: config.managerFile, agentSessionId: config.managerSession, paneId: "1", pid: 101 });
-  const starting = coordinator.command(earlyManager.connection, { kind: "ensure_pa" });
-  await entered.promise;
+  await f.coordinator.start();
+  const earlyManager = await f.admit("manager");
+  f.delayLaunch(barrier.promise);
+  const starting = f.coordinator.command(earlyManager, { kind: "ensure_pa" });
+  while (f.launches.length === 0) await Bun.sleep(1);
   const pa = f.store.runtimeBindings().find((entry) => entry.employeeId !== "manager");
   if (!pa) throw new Error("missing PA reservation");
-  const manifest = manifestSchema.parse(JSON.parse(readFileSync(join(config.startupRoot, "launches", `${pa.launchId}.json`), "utf8")));
-  const transcript = join(f.root, "tern-pa.jsonl");
-  writeFileSync(transcript, JSON.stringify({ type: "session", id: "pa-session" }) + "\n");
-  const request = { credential: manifest.credential, source: manifest.source, nativeSession: transcript, agentSessionId: "pa-session", paneId: "3", pid: 103 };
-  await expect(coordinator.admit(request)).rejects.toThrow("allocation is not committed");
+  const manifest = manifestSchema.parse(JSON.parse(readFileSync(join(f.config.startupRoot, "launches", `${pa.launchId}.json`), "utf8")));
+  const session = `s-${pa.launchId.replaceAll("-", "").slice(0, 28)}`;
+  const request = { credential: manifest.credential, source: manifest.source, nativeSession: join(f.root, `${session}.jsonl`), agentSessionId: session, paneId: "p1", pid: 40000 };
+  await expect(f.coordinator.admit(request)).rejects.toThrow("allocation is not committed");
   barrier.resolve();
   await starting;
-  await expect(coordinator.admit({ ...request, pid: 104 })).rejects.toThrow("not owned");
-  const admitted = await coordinator.admit(request);
+  expect(f.sample(pa.employeeId)).toMatchObject({ paneId: request.paneId, pid: request.pid, sessionId: session });
+  await expect(f.coordinator.admit({ ...request, pid: 104 })).rejects.toThrow("not owned");
+  const admitted = await f.coordinator.admit(request);
   expect(admitted.lifecycleSequence).toBe(0);
-  const sample = { backend: "tern" as const, paneId: "3", pid: 103, sessionId: "pa-session", sequence: 1, phase: "working" as const, pendingMessages: false };
-  await coordinator.poll(admitted.connection, undefined, undefined, sample);
-  await coordinator.poll(admitted.connection, undefined, undefined, sample);
-  await expect(coordinator.poll(admitted.connection, undefined, undefined, { ...sample, pendingMessages: true })).rejects.toThrow("sequence");
-  await expect(coordinator.poll(admitted.connection, undefined, undefined, { ...sample, sequence: 3 })).rejects.toThrow("sequence");
-  await coordinator.poll(admitted.connection, undefined, undefined, { ...sample, sequence: 2, phase: "idle" });
+  const sample = { paneId: request.paneId, pid: request.pid, sessionId: session, sequence: 1, phase: "working" as const, pendingMessages: false };
+  await f.coordinator.poll(admitted.connection, undefined, undefined, sample);
+  await f.coordinator.poll(admitted.connection, undefined, undefined, sample);
+  await expect(f.coordinator.poll(admitted.connection, undefined, undefined, { ...sample, pendingMessages: true })).rejects.toThrow("sequence");
+  await expect(f.coordinator.poll(admitted.connection, undefined, undefined, { ...sample, sequence: 3 })).rejects.toThrow("sequence");
+  await expect(f.coordinator.poll(admitted.connection, undefined, undefined, { ...sample, sequence: 2, sessionId: "another-session" })).rejects.toThrow("identity");
+  await expect(f.coordinator.poll(admitted.connection)).rejects.toThrow("lifecycle sample");
+  await f.coordinator.poll(admitted.connection, undefined, undefined, { ...sample, sequence: 2, phase: "idle" });
   const savedCheckpoint = f.store.runtimeBindings().find((entry) => entry.launchId === pa.launchId);
-  expect(savedCheckpoint).toMatchObject({ stateSequence: 2, observedState: "idle", ternObservation: { ...sample, sequence: 2, phase: "idle" } });
-  expect(() => f.store.observeRuntime({ employeeId: pa.employeeId, generation: pa.generation, nativeSession: transcript, state: "working", sequence: 3, observedAt: 999, ternObservation: { ...sample, sequence: 3 } })).toThrow("time regressed");
+  expect(savedCheckpoint).toMatchObject({ stateSequence: 2, observedState: "idle", paneObservation: { ...sample, sequence: 2, phase: "idle" } });
+  expect(() => f.store.observeRuntime({ employeeId: pa.employeeId, generation: pa.generation, nativeSession: request.nativeSession, state: "working", sequence: 3, observedAt: 999, paneObservation: { ...sample, sequence: 3 } })).toThrow("time regressed");
   expect(f.store.runtimeBindings().find((entry) => entry.launchId === pa.launchId)).toEqual(savedCheckpoint);
-  const resumed = await coordinator.admit(request);
+  const resumed = await f.coordinator.admit(request);
   expect(resumed.lifecycleSequence).toBe(2);
   expect(f.store.runtimeBindings().find((entry) => entry.launchId === pa.launchId)).toMatchObject({ stateSequence: 2, observedState: "idle" });
-  alive = false;
-  await expect(coordinator.command(resumed.connection, { kind: "begin_turn" })).rejects.toThrow("no longer owned");
+  f.terminal.setPid(request.paneId, null);
+  await expect(f.coordinator.command(resumed.connection, { kind: "begin_turn" })).rejects.toThrow("no longer owned");
   expect(f.store.runtimeBindings().find((entry) => entry.launchId === pa.launchId)?.turnActive).toBe(false);
-  await expect(coordinator.command(resumed.connection, { kind: "begin_turn" })).rejects.toThrow("not admitted");
-  alive = true;
-  const reconnected = await coordinator.admit(request);
-  alive = false;
-  await expect(coordinator.poll(reconnected.connection, undefined, undefined, { ...sample, sequence: 3 })).rejects.toThrow("no longer owned");
+  await expect(f.coordinator.command(resumed.connection, { kind: "begin_turn" })).rejects.toThrow("not admitted");
+  f.terminal.setPid(request.paneId, request.pid);
+  const reconnected = await f.coordinator.admit(request);
+  f.terminal.setPid(request.paneId, null);
+  await expect(f.coordinator.poll(reconnected.connection, undefined, undefined, { ...sample, sequence: 3 })).rejects.toThrow("no longer owned");
+  f.terminal.setPid(request.paneId, request.pid);
   const managerRuntime = f.store.runtimeBindings().find((entry) => entry.employeeId === "manager");
   if (!managerRuntime) throw new Error("missing manager reservation");
-  const managerRequest = { credential: config.managerCredential, source: managerRuntime.source, nativeSession: config.managerFile, agentSessionId: config.managerSession, paneId: "1", pid: 101 };
-  const manager = await coordinator.admit(managerRequest);
+  const managerRequest = { credential: f.config.managerCredential, source: managerRuntime.source, nativeSession: f.config.managerFile, agentSessionId: f.config.managerSession, paneId: f.config.managerPaneId, pid: managerPid };
+  await expect(f.coordinator.admit({ ...managerRequest, pid: request.pid })).rejects.toThrow();
+  const manager = await f.coordinator.admit(managerRequest);
   const replace = { kind: "replace" as const, employeeId: pa.employeeId, evidence: "verified stopped" };
-  await expect(coordinator.command(manager.connection, replace)).rejects.toThrow("live or recently");
-  clock = 2501;
-  const currentManager = await coordinator.admit(managerRequest);
-  inspectFailed = true;
-  await expect(coordinator.command(currentManager.connection, replace)).rejects.toThrow("inspect unavailable");
-  inspectFailed = false;
-  await expect(coordinator.command(currentManager.connection, replace)).rejects.toThrow("live or recently");
-  blockAbsent = true;
-  await expect(coordinator.command(currentManager.connection, replace)).rejects.toThrow("live or recently");
-  processAbsent = true;
-  await expect(coordinator.command(currentManager.connection, replace)).resolves.toEqual({ generation: 2 });
+  await expect(f.coordinator.command(manager.connection, replace)).rejects.toThrow("live or recently");
+  f.advance(2501);
+  const currentManager = await f.coordinator.admit(managerRequest);
+  f.failAbsence(new Error("pane lookup unavailable"));
+  await expect(f.coordinator.command(currentManager.connection, replace)).rejects.toThrow("pane lookup unavailable");
+  f.failAbsence(null);
+  await expect(f.coordinator.command(currentManager.connection, replace)).rejects.toThrow("live or recently");
+  f.terminal.markAbsent(request.paneId);
+  await expect(f.coordinator.command(currentManager.connection, replace)).rejects.toThrow("live or recently");
+  f.terminal.exitProcess(request.pid);
+  await expect(f.coordinator.command(currentManager.connection, replace)).resolves.toEqual({ generation: 2 });
   expect(f.store.runtimeBindings().findLast((entry) => entry.employeeId === pa.employeeId)).toMatchObject({ generation: 2, state: "prepared" });
-  await expect(coordinator.admit(request)).rejects.toThrow("superseded");
-  expect(creates).toBe(1);
+  await expect(f.coordinator.admit(request)).rejects.toThrow("superseded");
+  expect(f.launches).toHaveLength(1);
 });
 
 test("manager startup does not launch a PA before a question exists", async () => {
@@ -1738,11 +1722,11 @@ test("question assistant starts only on demand and does not receive periodic che
   const f = fixture(8);
   await f.coordinator.start();
   const source = f.store.runtimeBindings().find((r) => r.employeeId === "manager")!.source;
-  const manager = (await f.coordinator.admit({ credential: "manager-secret", nativeSession: f.config.managerFile, paneId: "w1:p1", source })).connection;
+  const manager = (await f.coordinator.admit({ credential: "manager-secret", nativeSession: f.config.managerFile, agentSessionId: f.config.managerSession, paneId: f.config.managerPaneId, pid: managerPid, source })).connection;
   const first = await f.coordinator.command(manager, { kind: "ensure_pa" });
   expect(await f.coordinator.command(manager, { kind: "ensure_pa" })).toEqual(first);
   expect(f.launches).toHaveLength(1);
-  expect(f.launches[0]?.args).not.toContain("--model");
+  expect(f.launches[0]?.argv).not.toContain("--model");
   f.advance(5000);
   await f.coordinator.tick();
   expect(f.store.snapshot().messages.filter((message) => message.id.startsWith("pa-check-"))).toHaveLength(0);
@@ -1752,7 +1736,7 @@ test("manager can run the durable queue migration without a PA or crew", async (
   const f = fixture(8);
   await f.coordinator.start();
   const source = f.store.runtimeBindings().find((r) => r.employeeId === "manager")!.source;
-  const manager = (await f.coordinator.admit({ credential: "manager-secret", nativeSession: f.config.managerFile, paneId: "w1:p1", source })).connection;
+  const manager = (await f.coordinator.admit({ credential: "manager-secret", nativeSession: f.config.managerFile, agentSessionId: f.config.managerSession, paneId: f.config.managerPaneId, pid: managerPid, source })).connection;
   const receipt = await f.coordinator.command(manager, { kind: "manager_migrate", migrationId: "migration-1" });
   expect(receipt).toMatchObject({ migrationId: "migration-1", migrated: [], blocked: [] });
   expect(await f.coordinator.command(manager, { kind: "manager_migrate", migrationId: "migration-1" })).toEqual(receipt);
@@ -1927,10 +1911,9 @@ test("restart reconciles an absent original process without replaying uncertain 
   mkdirSync(other);
   const base = { manager: f.store.managerBinding, workflow: "pipeline" as const, limit: 2, target: "main", repository: f.config.boundRoot };
   f.store.reserveManagerRun({ ...base, itemId: "gone", launchKey: "gone-run", branch: "gone-branch", worktree: f.config.boundRoot });
-  const child = spawn(process.execPath, ["-e", ""], { stdio: "ignore" });
+  const child = Bun.spawn([process.execPath, "-e", ""], { stdio: ["ignore", "ignore", "ignore"] });
   const deadPid = child.pid;
-  if (!deadPid) throw new Error("fixture process did not start");
-  await new Promise<void>((resolve) => child.once("close", () => resolve()));
+  await child.exited;
   const location = { kind: "omp-rpc", pid: deadPid, sessionId: "lost-session" };
   f.store.acceptManagerRun({ manager: f.store.managerBinding, launchKey: "gone-run", location });
   f.store.reserveManagerRun({ ...base, itemId: "present", launchKey: "present-run", branch: "present-branch", worktree: other });
@@ -1938,16 +1921,48 @@ test("restart reconciles an absent original process without replaying uncertain 
   f.store.close();
   const reopened = openStore({ path: join(f.config.stateDirectory, "staff.sqlite"), scope: { skillsHome: f.config.skillsHome, startupRoot: f.config.startupRoot, boundRoot: f.config.boundRoot, host: "host", name: f.config.name, managerSession: f.config.managerSession }, owner: { id: "restarted", managerGeneration: 1, leaseMs: 60000 }, now: () => 2000 });
   stores.push(reopened);
-  const coordinator = openCoordinator({ store: reopened, herdr: f.herdr, config: f.config, now: () => 2000 });
+  const coordinator = openCoordinator({ store: reopened, terminal: f.runtime, config: f.config, now: () => 2000 });
   await coordinator.start();
   await coordinator.tick();
-  for (let i = 0; i < 100 && !reopened.managerRuns().find((run) => run.launchKey === "gone-run")?.termination; i++) await Bun.sleep(20);
+  for (let i = 0; i < 500 && !reopened.managerRuns().find((run) => run.launchKey === "gone-run")?.termination; i++) await Bun.sleep(20);
   expect(reopened.managerRunExit("gone-run")).toEqual(location);
   expect(reopened.managerRuns().find((run) => run.launchKey === "gone-run")).toMatchObject({ state: "uncertain", termination: { status: "terminated" } });
   expect(reopened.managerRunExit("present-run")).toBeNull();
   expect(() => reopened.reserveManagerRun({ ...base, manager: reopened.managerBinding, itemId: "gone", launchKey: "gone-retry", branch: "gone-branch", worktree: f.config.boundRoot })).toThrow();
   await coordinator.shutdown();
 }, 30000);
+
+type SavedBinding = Omit<RuntimeBinding, "terminal" | "paneObservation"> & Readonly<{ terminalId: string | null; tabId: string | null }>;
+type HistoricalStore = Omit<StartupStore, "prepareRuntime" | "updateRuntime" | "runtimeBindings" | "employeeRuntime" | "observeRuntime" | "dispatchRuntimeAllocation"> & Readonly<{
+  prepareRuntime: (binding: SavedBinding) => SavedBinding;
+  updateRuntime: (binding: SavedBinding) => SavedBinding;
+  runtimeBindings: () => readonly SavedBinding[];
+  employeeRuntime: (employeeId: string, generation: number) => SavedBinding | null;
+  observeRuntime: (input: Omit<Parameters<StartupStore["observeRuntime"]>[0], "paneObservation">) => void;
+  dispatchRuntimeAllocation: (binding: SavedBinding, effect: () => Promise<Readonly<{ tabId: string; paneId: string }>>) => Promise<unknown>;
+}>;
+// The v8.1.8 store saves pane bindings in its own shape; translate at the store boundary so the current coordinator can drive it.
+function withHistoricalBindings(open: (input: Parameters<typeof openStore>[0]) => HistoricalStore): typeof openStore {
+  return (input) => {
+    const store = open(input);
+    const saved = ({ terminal: _terminal, paneObservation: _observation, ...binding }: RuntimeBinding): SavedBinding => ({ ...binding, terminalId: binding.paneId, tabId: null });
+    const current = ({ terminalId: _terminalId, tabId: _tabId, ...binding }: SavedBinding): RuntimeBinding => ({ ...binding, terminal: binding.paneId === null ? null : "fake" });
+    return {
+      ...store,
+      prepareRuntime: (binding) => current(store.prepareRuntime(saved(binding))),
+      updateRuntime: (binding) => current(store.updateRuntime(saved(binding))),
+      runtimeBindings: () => store.runtimeBindings().map(current),
+      employeeRuntime: (employeeId, generation) => { const found = store.employeeRuntime(employeeId, generation); return found === null ? null : current(found); },
+      observeRuntime: ({ paneObservation: _observation, ...observation }) => store.observeRuntime(observation),
+      dispatchRuntimeAllocation: async (binding, effect) => {
+        let created: PaneRef | null = null;
+        await store.dispatchRuntimeAllocation(saved(binding), async () => { const pane = await effect(); created = pane; return { tabId: pane.paneId, paneId: pane.paneId }; });
+        if (created === null) throw new Error("Historical allocation returned no pane");
+        return created;
+      },
+    };
+  };
+}
 
 test("cooperative cancellation transfers a finished team's queued item while another team continues", async () => {
   const historical = realpathSync(mkdtempSync(join(tmpdir(), "startup-v818-")));
@@ -1957,7 +1972,7 @@ test("cooperative cancellation transfers a finished team's queued item while ano
   execFileSync("tar", ["-xf", archive, "-C", historical]);
   symlinkSync(resolve(import.meta.dir, "../node_modules"), join(historical, "extensions/startup/node_modules"));
   const historicalStore = await import(join(historical, "extensions/startup/src/store.ts"));
-  const source = fixture(8, historicalStore.openStore);
+  const source = fixture(8, withHistoricalBindings(historicalStore.openStore));
   const target = fixture(8);
   const { manager } = await source.ready();
   const destination = await target.ready();
@@ -1987,14 +2002,17 @@ test("cooperative cancellation transfers a finished team's queued item while ano
   expect(source.store.snapshot().teams.find((row) => row.id === other.id)?.state).not.toBe("finished");
 });
 
-test("manager requests cooperative legacy handover idempotently through the original host", async () => {
+test("manager requests cooperative legacy handover idempotently through the original host of a root saved by an older runtime", async () => {
   const source = fixture(8);
   const target = fixture(8);
   await source.ready();
   const destination = await target.ready();
   servers.push(serveCoordinator({ coordinator: source.coordinator, socketPath: source.config.socketPath }));
   writeFileSync(join(source.config.startupRoot, "binding.json"), JSON.stringify({ scope: source.store.scope, executionLimit: 8 }), { mode: 0o600 });
-  writeFileSync(join(source.config.startupRoot, "runtime-config.json"), JSON.stringify({ ...source.config, herdrBinary: "herdr", workspaceId: "w1", ownerGeneration: 1 }), { mode: 0o600 });
+  const { terminal: _terminal, managerPid: _pid, ...common } = source.config;
+  const older = { ...common, ownerGeneration: 1, savedPaneLocator: "w1:p1", savedTerminalExecutable: "/usr/local/bin/older-terminal" };
+  expect(savedByOlderRuntime(older)).toBe(true);
+  writeFileSync(join(source.config.startupRoot, "runtime-config.json"), JSON.stringify(older), { mode: 0o600 });
   const request = { kind: "manager_request_handover", migrationId: "migrate-one", sourceRoot: source.config.startupRoot, itemId: "ITEM-1", intentId: "cancel-one" };
   await expect(target.coordinator.command(destination.manager, { ...request, migrationId: "invalid/id" })).rejects.toThrow();
   const altered = new Database(join(source.config.startupRoot, "staff.sqlite"));

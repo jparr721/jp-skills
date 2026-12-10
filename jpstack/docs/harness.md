@@ -31,6 +31,7 @@ Read only the active workspace's transcripts. Never glob across workspaces; that
 | Neutral name in a skill | Claude Code | Elsewhere |
 | --- | --- | --- |
 | Subagent tool (spawn a subagent) | `Agent` | The harness's subagent/task tool. With none, do the work inline and say so. |
+| Worker chat in a pane (start, watch, message or close a worker agent in another pane) | The `jp-workers` skill. With no registered terminal, use the subagent tool and say so. | Same |
 | Ask the user (structured question) | `AskUserQuestion`; in `-p` mode ask in plain text | Plain text |
 | Todo list | `TodoWrite` / task tools if offered, else a list in the reply updated each phase | Same |
 | Run another jpstack skill (`/name` or "the **name** skill") | The `Skill` tool when it lists the skill, else `Read <jpstack>/skills/<name>/SKILL.md` | Read the SKILL.md |

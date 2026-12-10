@@ -7,12 +7,12 @@ import { cfgTaskMaxConcurrency } from "@oh-my-pi/pi-coding-agent/task/settings";
 import type { HostAPI } from "./index";
 import { executionSkillsHome, bootSelection, parseBootCommand, persistBinding, StartupBootError, type BootCommand, type Selection } from "./src/boot";
 import { encode } from "./src/contracts";
-import { assertNativeTranscript, attach, inputBlock, reconcileInput, inputSchema, installLaunchedEmployee, nativeRoot, nativeTranscriptRoot, paneEnvironment, receive, registerTools, sameRoot, type Admission, type Environment, type NativeRootFn } from "./src/employee-entry";
+import { assertNativeTranscript, attach, inputBlock, reconcileInput, inputSchema, installLaunchedEmployee, nativeRoot, nativeTranscriptRoot, paneEnvironment, receive, registerTools, sameRoot, type Admission, type DetectPane, type Environment, type NativeRootFn } from "./src/employee-entry";
 import type { NativeContext } from "./src/omp-adapter";
 import { loadProfile, verifyProfile } from "./src/profiles";
-import { integrationPath, launchRuntimeHost, managerProcessInstance, readPrivateJson, parseRuntimeHostConfig, type RuntimeHostConfig } from "./src/v7-launch";
+import { detectTerminal } from "./src/terminal-runtime";
+import { launchRuntimeHost, managerProcessInstance, readPrivateJson, parseRuntimeHostConfig, type RuntimeHostConfig } from "./src/v7-launch";
 
-export { integrationPath } from "./src/v7-launch";
 export { installLaunchedEmployee } from "./src/employee-entry";
 export type EntryConfig = Readonly<{
   skillsHome: string;
@@ -23,7 +23,7 @@ export type EntryConfig = Readonly<{
   nativeLimit: (ctx: NativeContext) => number;
   harness: "omp" | "claude";
   root: NativeRootFn;
-  integration: (environment: Environment) => string;
+  detect: DetectPane;
 }>;
 
 export function installStartup(host: HostAPI, input: EntryConfig): void {
@@ -51,9 +51,7 @@ export function installStartup(host: HostAPI, input: EntryConfig): void {
     const nativeSession = ctx.sessionManager.getSessionId();
     const nativeFile: string = (await input.root(host, ctx)).file;
     const contextFile = ctx.sessionManager.getSessionFile();
-    const location = await paneEnvironment(input.environment);
-    if (location.backend === "tern" && input.harness !== "omp")
-      throw new StartupBootError("Tern Startup currently requires the native OMP root lifecycle; Claude remains supported with Herdr");
+    const location = await paneEnvironment(input.environment, input.detect);
     if (stopped || ctx.sessionManager.getSessionId() !== nativeSession || ctx.sessionManager.getSessionFile() !== contextFile) throw new StartupBootError("Manager native identity changed during startup discovery");
     const next: Selection | null = bootSelection({ cwd: ctx.cwd, skillsHome: input.skillsHome, startupRoot: input.environment.STARTUP_ROOT ?? input.startupRoot, skillsRoot: input.skillsRoot, host: hostname(), managerSession: ctx.sessionManager.getSessionId(), command, explicitName: input.environment.STARTUP_NAME ?? null, executionLimit: input.environment.STARTUP_EXECUTION_LIMIT === undefined ? null : z.coerce.number().int().positive().parse(input.environment.STARTUP_EXECUTION_LIMIT) });
     if (next === null) return;
@@ -69,13 +67,10 @@ export function installStartup(host: HostAPI, input: EntryConfig): void {
     const saved: RuntimeHostConfig | null = runtimeConfig ?? (existsSync(savedPath) ? parseRuntimeHostConfig(readPrivateJson(savedPath)) : null);
     if (saved !== null && (("harness" in saved ? saved.harness : "omp") !== input.harness || saved.name !== next.name || saved.skillsHome !== next.skillsHome || saved.startupRoot !== next.startupRoot || saved.stateDirectory !== next.startupRoot ||
       saved.boundRoot !== next.boundRoot || saved.skillsRoot !== next.skillsRoot || saved.managerSession !== ctx.sessionManager.getSessionId() ||
-      (input.harness === "omp" && realpathSync(saved.managerFile) !== realpathSync(nativeFile)) || saved.managerPaneId !== location.paneId || saved.profile !== location.profile ||
-      (location.backend === "tern"
-        ? !("backend" in saved) || saved.ternSession !== location.session || saved.ternWindow !== location.window || saved.ternSocket !== location.socketPath || saved.ternBinary !== location.binary
-        : "backend" in saved || saved.workspaceId !== location.workspaceId || saved.herdrSession !== location.session)))
+      (input.harness === "omp" && realpathSync(saved.managerFile) !== realpathSync(nativeFile)) || saved.terminal !== location.terminal || saved.managerPaneId !== location.paneId || saved.profile !== location.profile))
       throw new StartupBootError("Resume requires the saved manager transcript, terminal pane, session, profile and Startup root. Reopen that manager session; do not create another crew or replace its state.");
-    if (saved !== null && "backend" in saved && (saved.managerPid !== process.pid || saved.managerInstance !== managerProcessInstance) && !allowManagerRebind)
-      throw new StartupBootError("Manager process changed; use /startup-retry in the saved Tern pane to authorize fenced recovery");
+    if (saved !== null && (saved.managerPid !== process.pid || saved.managerInstance !== managerProcessInstance) && !allowManagerRebind)
+      throw new StartupBootError("Manager process changed; use /startup-retry in the saved manager pane to authorize fenced recovery");
     const executionLimit: number = saved?.policy.executionLimit ?? next.executionLimit ?? (z.number().int().positive().safe().parse(input.nativeLimit(ctx)) + 1);
     if (executionLimit < 2) throw new StartupBootError("Startup requires at least two root slots for manager and work");
     const profile = loadProfile({ skillsRoot: next.skillsRoot, role: "manager", employeeId: "manager", generation: 1 });
@@ -89,14 +84,12 @@ export function installStartup(host: HostAPI, input: EntryConfig): void {
       managerCredential: randomUUID(), policy: { tickMs: 1000, paCadenceMs: 60000, progressDeadlineMs: 300000, connectionDeadlineMs: 30000, executionLimit },
       skillsHome: next.skillsHome, startupRoot: next.startupRoot, ownerGeneration: 1,
     };
-    const fresh: RuntimeHostConfig = location.backend === "tern"
-      ? { ...common, backend: "tern", ternSession: location.session, ternWindow: location.window, ternSocket: location.socketPath, ternBinary: location.binary, managerPid: process.pid, managerInstance: managerProcessInstance }
-      : { ...common, herdrSession: location.session, workspaceId: location.workspaceId, herdrBinary: input.environment.HERDR_BIN_PATH ?? "herdr", herdrIntegration: input.integration(input.environment) };
-    const requested = saved !== null && "backend" in saved ? { ...saved, managerPid: process.pid, managerInstance: managerProcessInstance } : saved;
+    const fresh: RuntimeHostConfig = { ...common, terminal: location.terminal, managerPid: process.pid, managerInstance: managerProcessInstance };
+    const requested = saved === null ? null : { ...saved, managerPid: process.pid, managerInstance: managerProcessInstance };
     const config: RuntimeHostConfig = await input.launch(requested ?? (input.harness === "claude" ? { ...fresh, harness: "claude" } : fresh), { allowManagerRebind });
     runtimeConfig = config;
     if (stopped || ctx.sessionManager.getSessionId() !== nativeSession || ctx.sessionManager.getSessionFile() !== contextFile) throw new StartupBootError("Manager identity changed during owner launch; preserve launch evidence and reconcile before retry");
-    const connected = await attach(host, ctx, { socketPath: config.socketPath, credential: config.managerCredential, source: profile.source, employeeId: "manager", generation: 1, profile: location.profile, harness: input.harness, skillsHome: next.skillsHome, startupRoot: next.startupRoot, skillsRoot: next.skillsRoot, ...(location.backend === "tern" ? { backend: "tern" as const } : {}) }, { ...input.environment, STARTUP_ROOT: next.startupRoot, JP_SKILLS_HOME: next.skillsHome }, input.root);
+    const connected = await attach(host, ctx, { socketPath: config.socketPath, credential: config.managerCredential, source: profile.source, employeeId: "manager", generation: 1, profile: location.profile, harness: input.harness, skillsHome: next.skillsHome, startupRoot: next.startupRoot, skillsRoot: next.skillsRoot }, { ...input.environment, STARTUP_ROOT: next.startupRoot, JP_SKILLS_HOME: next.skillsHome }, input.root, input.detect);
     if (stopped) { await connected.close(); return; }
     admitted = connected;
     await reconcileInput(connected);
@@ -194,7 +187,7 @@ export default function startup(host: HostAPI): void {
     startupRoot: process.env.STARTUP_ROOT ?? null,
     skillsRoot: resolve(process.env.STARTUP_SKILLS_ROOT ?? join(import.meta.dir, "../..")),
     environment: process.env, launch: launchRuntimeHost,
-    harness: "omp", root: nativeRoot, integration: integrationPath,
+    harness: "omp", root: nativeRoot, detect: () => detectTerminal(),
     nativeLimit: (ctx) => {
       const session = host.pi.AgentRegistry.global().get(ctx.agent.id)?.session;
       if (session === undefined || session === null) throw new StartupBootError("Native root execution capacity is unavailable; set STARTUP_EXECUTION_LIMIT explicitly");

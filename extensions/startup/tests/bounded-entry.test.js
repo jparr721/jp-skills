@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { execFileSync } from "node:child_process";
-import { chmodSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { z } from "zod";
@@ -67,6 +67,64 @@ test.each(["merged", "ready-pr"])("nested hotfix inherits %s and needs no human 
   }
 }, 30000);
 
+test("bounded launch opens one pane in the detected terminal and pins its launched process", async () => {
+  const nested = process.env.JP_BOUNDED_LAUNCH_DIRECTORY;
+  const directory = nested ?? realpathSync(mkdtempSync(join(tmpdir(), "bounded-launch-")));
+  const log = join(directory, "calls.log");
+  if (!nested) {
+    try {
+      symlinkSync("/bin/sleep", join(directory, "omp"));
+      writeFileSync(join(directory, "python3"), [
+        "#!/bin/sh",
+        "shift",
+        `printf '%s\\n' "$*" >> '${log}'`,
+        "case \"$1\" in",
+        "  detect) printf '%s' '{\"terminal\":\"fake\",\"self\":\"p0\"}' ;;",
+        "  spawn) printf '%s' '{\"worker\":\"w1\",\"id\":\"p1\",\"terminal\":\"fake\"}' ;;",
+        `  pane-process) printf '{"state":"present","pid":%s}' "$(cat '${join(directory, "pane.pid")}')" ;;`,
+        "  *) exit 5 ;;",
+        "esac",
+        "",
+      ].join("\n"));
+      chmodSync(join(directory, "python3"), 0o755);
+      execFileSync(process.execPath, ["test", import.meta.path, "-t", "bounded launch opens one pane"], {
+        cwd: process.cwd(), env: { ...process.env, PATH: `${directory}:${process.env.PATH}`, JP_BOUNDED_LAUNCH_DIRECTORY: directory }, stdio: "pipe",
+      });
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+    return;
+  }
+  const tools = new Map();
+  const hooks = new Map();
+  const sessionManager = { getSessionId: () => "session" };
+  const root = { id: "root", session: { sessionManager } };
+  const cwd = realpathSync(process.cwd());
+  const context = { agent: { id: "root", kind: "main" }, sessionManager, cwd, models: { current: () => ({ provider: "test", id: "model" }) } };
+  const omp = realpathSync(join(directory, "omp"));
+  const pane = Bun.spawn([omp, "30"], { stdin: "ignore", stdout: "ignore", stderr: "ignore" });
+  writeFileSync(join(directory, "pane.pid"), String(pane.pid));
+  try {
+    boundedEntry({ zod: z, pi: { AgentRegistry: { global: () => ({ get: () => root }) } }, registerTool: (tool) => tools.set(tool.name, tool), on: (name, handler) => hooks.set(name, handler) });
+    expect(Object.keys(z.toJSONSchema(tools.get("bounded_launch").parameters).properties).sort()).toEqual(["cwd", "directive", "launchKey", "scopeId"]);
+    const call = (name, args) => tools.get(name).execute("test", args, undefined, undefined, context);
+    const begin = JSON.parse((await call("bounded_begin", { workflow: "hotfix", itemIds: ["A"], reviewLimit: 1, landing: { mode: "ready-pr", target: "main" } })).content[0].text);
+    const launch = { scopeId: begin.scopeId, launchKey: "launch-1", cwd, directive: "Fix the item" };
+    const receipt = JSON.parse((await call("bounded_launch", launch)).content[0].text);
+    expect(receipt).toEqual({ launchKey: "launch-1", scopeId: begin.scopeId, terminal: "fake", paneId: "p1", pid: pane.pid });
+    const calls = readFileSync(log, "utf8").trim().split("\n");
+    expect(calls[0]).toBe("detect");
+    expect(calls[1]).toStartWith(`spawn --key ${begin.scopeId}/launch-1 --cwd ${cwd} --near p0 --terminal fake --env `);
+    expect(calls[1]).toContain(" --env JP_WORKFLOW_INHERITED_MANIFEST=/");
+    expect(calls[1]).toContain(` -- ${omp} --no-extensions --extension `);
+    expect(calls[1]).toEndWith("Perform this owner assignment and report the actual result: Fix the item");
+    expect(calls.slice(2).every((entry) => entry === "pane-process --id p1 --terminal fake")).toBe(true);
+    await expect(call("bounded_launch", launch)).rejects.toThrow("already attempted");
+    expect(readFileSync(log, "utf8").trim().split("\n").filter((entry) => entry.startsWith("spawn"))).toHaveLength(1);
+  } finally {
+    pane.kill("SIGKILL");
+    await hooks.get("session_shutdown")?.({}, context);
+  }
+}, 30000);
+
 test.each([
   { label: "pipeline follows mixed async receipt", workflow: "pipeline", dispatchError: false, terminalAgent: "task", rejected: false },
   { label: "planner follows mixed async receipt", workflow: "factory", dispatchError: false, terminalAgent: "task", rejected: false },
@@ -76,7 +134,7 @@ test.each([
   const host = new BoundedWorkflowHost(workflow, ["A"], 2);
   const bridge = await startWorkflowBridge(host, { acceptBoundHostReceipts: true, validatePlan: async () => true });
   const prepared = bridge.prepareRunManifest({ scopeId: host.rootId });
-  prepared.publish({ kind: "tern", runtime: { ownsProcess: async () => true }, blockId: "1", pid: 123 });
+  prepared.publish({ runtime: { ownsProcess: async () => true }, terminal: "fake", paneId: "1", pid: 123 });
   const jobs = [];
   const tools = new Map();
   const hooks = new Map();
@@ -177,7 +235,7 @@ test.each([
     validateRole: async () => true,
   });
   const prepared = bridge.prepareRunManifest({ scopeId: host.rootId });
-  prepared.publish({ kind: "tern", runtime: { ownsProcess: async () => true }, blockId: "1", pid: 123 });
+  prepared.publish({ runtime: { ownsProcess: async () => true }, terminal: "fake", paneId: "1", pid: 123 });
   const jobs = [];
   const tools = new Map();
   const hooks = new Map();

@@ -734,6 +734,31 @@ test("workflow review finalizer projects strict core from extensible result outp
   }
 });
 
+test("a launch that certainly started no pane keeps its key and does not block settling its claim", (): void => {
+  const f = fixture();
+  const t = active(f, "failed-launch", []);
+  f.store.captureIntake({ architect: t.architectBinding, capture: {
+    captureId: "capture-failed-launch", eventId: "failed-launch",
+    rows: [{ id: "item-failed-launch", expectedRevision: null, fields: fields("Work") }], receipt: "captured",
+  } });
+  for (const binding of [t.architectBinding, t.qaBinding, t.devBinding]) {
+    const claim = f.store.claimNext({ employee: binding });
+    if (!claim) throw new Error("Missing readiness assignment");
+    f.store.settleClaim({ employee: binding, claimId: claim.claim.id, result: completed(`bootstrap-${binding.employeeId}`) });
+  }
+  const itemId = "item-failed-launch";
+  f.store.transitionItem({ employee: t.architectBinding, request: { action: "assign", requestId: "assign", itemId, expectedRevision: 1, employeeId: t.dev, evidence: {} } });
+  const devClaim = f.store.claimNext({ employee: t.devBinding });
+  if (!devClaim) throw new Error("Missing dev assignment");
+  f.store.setWorkflowLimit({ manager: f.store.managerBinding, itemId, limit: 2, target: "main" });
+  const request = { employee: t.devBinding, itemId, claimId: devClaim.claim.id, workflow: "pipeline" as const, limit: 2, launchKey: "refused-launch", assertConnection: () => {} };
+  const authority = f.store.createWorkflowAuthority(request);
+  authority.launchState("failed", null);
+  expect(() => authority.launchState("accepted", { paneId: "pane" })).toThrow("no longer pending");
+  expect(() => f.store.createWorkflowAuthority(request)).toThrow("already attempted");
+  expect(() => f.store.settleClaim({ employee: t.devBinding, claimId: devClaim.claim.id, result: completed("dev-result") })).not.toThrow();
+});
+
 test.each(["code", "research"])("completion respects review scope for %s items", (kind: string): void => {
   const f = fixture();
   const t = active(f, `completion-${kind}`, []);
@@ -2352,7 +2377,7 @@ test("verified completion holds its worktree until original worker termination i
   f.store.captureIntake({ architect: f.store.managerBinding, capture: { captureId: "verify-capture", eventId: "verify-event", rows: [{ id: "one", expectedRevision: null, fields: fields("One") }, { id: "two", expectedRevision: null, fields: fields("Two") }], receipt: "captured" } });
   const args = { manager: f.store.managerBinding, itemId: "one", workflow: "pipeline" as const, limit: 2, target: "main", branch: "work-one", launchKey: "verify-run", repository: f.scope.boundRoot, worktree: f.scope.boundRoot };
   f.store.reserveManagerRun(args);
-  const location = { kind: "tern", blockId: "pane-1", pid: 123 };
+  const location = { terminal: "fake", paneId: "pane-1", pid: 123 };
   f.store.acceptManagerRun({ manager: f.store.managerBinding, launchKey: args.launchKey, location });
   const head = "a".repeat(40);
   const review = { reviewId: "review-1", launchKey: args.launchKey, head, reviewerId: "reviewer", invocationId: "job-1" };
@@ -2391,7 +2416,7 @@ test("a verified terminal run releases its repository without approving or repla
   f.store.captureIntake({ architect: f.store.managerBinding, capture: { captureId: "terminal-capture", eventId: "terminal-event", rows: [{ id: "one", expectedRevision: null, fields: fields("One") }, { id: "two", expectedRevision: null, fields: fields("Two") }], receipt: "captured" } });
   const args = { manager: f.store.managerBinding, itemId: "one", workflow: "pipeline" as const, limit: 2, target: "main", branch: "work-one", launchKey: "terminal-run", repository: f.scope.boundRoot, worktree: f.scope.boundRoot };
   f.store.reserveManagerRun(args);
-  const location = { kind: "tern", blockId: "pane-1", pid: 123 };
+  const location = { terminal: "fake", paneId: "pane-1", pid: 123 };
   f.store.acceptManagerRun({ manager: f.store.managerBinding, launchKey: args.launchKey, location });
   f.store.settleManagerRun({ manager: f.store.managerBinding, launchKey: args.launchKey, state: "failed", outcome: { reason: "failed" } });
   const proof = { launchKey: args.launchKey, itemId: args.itemId, location, status: "terminated", evidence: "native exit record", outcome: "failed-no-effect" };
@@ -2411,7 +2436,7 @@ test("completion verification cannot settle a run changed while the verifier was
   f.store.captureIntake({ architect: f.store.managerBinding, capture: { captureId: "verify-race-capture", eventId: "verify-race", rows: [{ id: "race", expectedRevision: null, fields: fields("Race") }], receipt: "captured" } });
   const args = { manager: f.store.managerBinding, itemId: "race", workflow: "hotfix" as const, limit: 1, target: "main", branch: "work-one", launchKey: "race-run", repository: f.scope.boundRoot, worktree: f.scope.boundRoot };
   f.store.reserveManagerRun(args);
-  const location = { kind: "tern", blockId: "pane-1", pid: 123 };
+  const location = { terminal: "fake", paneId: "pane-1", pid: 123 };
   f.store.acceptManagerRun({ manager: f.store.managerBinding, launchKey: args.launchKey, location });
   const head = "a".repeat(40);
   const evidence = { launchKey: args.launchKey, itemId: args.itemId, location, repository: args.repository, worktree: args.worktree, target: args.target, head, prNumber: 42, prState: "MERGED", prDraft: false, mergeCommit: "c".repeat(40), review: { reviewId: "review-1", reviewerId: "reviewer", invocationId: "job-1", head, verdict: "approve", rounds: 1 } };
@@ -2439,7 +2464,7 @@ test("durable reviews require a correlated verifier and retain budget across res
   f.store.captureIntake({ architect: f.store.managerBinding, capture: { captureId: "review-direct-capture", eventId: "review-direct", rows: [{ id: "item", expectedRevision: null, fields: fields("Review") }], receipt: "captured" } });
   const args = { manager: f.store.managerBinding, itemId: "item", workflow: "hotfix" as const, limit: 1, target: "main", branch: "work-one", launchKey: "review-direct-run", repository: f.scope.boundRoot, worktree: f.scope.boundRoot };
   f.store.reserveManagerRun(args);
-  f.store.acceptManagerRun({ manager: f.store.managerBinding, launchKey: args.launchKey, location: { kind: "tern", blockId: "one", pid: 42 } });
+  f.store.acceptManagerRun({ manager: f.store.managerBinding, launchKey: args.launchKey, location: { terminal: "fake", paneId: "one", pid: 42 } });
   const head = "a".repeat(40);
   const request = { manager: f.store.managerBinding, launchKey: args.launchKey, reviewId: "review-1", head, reviewerId: "reviewer", invocationId: "job-1" };
   expect(f.store.reserveManagerReview(request)).toMatchObject({ state: "active", reviewerId: null, invocationId: null });
@@ -2461,7 +2486,7 @@ test("verified termination permits retry with the original review budget", async
   f.store.recordIntake({ manager: f.store.managerBinding, event: { eventId: "retry-event", input: "request", amendItemIds: [] } });
   f.store.captureIntake({ architect: f.store.managerBinding, capture: { captureId: "retry-capture", eventId: "retry-event", rows: [{ id: "retry", expectedRevision: null, fields: fields("Retry") }], receipt: "captured" } });
   const args = { manager: f.store.managerBinding, itemId: "retry", workflow: "pipeline" as const, limit: 2, target: "main", branch: "work-one", launchKey: "retry-first", repository: f.scope.boundRoot, worktree: f.scope.boundRoot };
-  const location = { kind: "tern", blockId: "first", pid: 1 };
+  const location = { terminal: "fake", paneId: "first", pid: 1 };
   f.store.reserveManagerRun(args);
   f.store.acceptManagerRun({ manager: args.manager, launchKey: args.launchKey, location });
   const head = "a".repeat(40);
@@ -2473,7 +2498,7 @@ test("verified termination permits retry with the original review budget", async
   await f.store.releaseManagerRun({ manager: args.manager, launchKey: args.launchKey, verify: async () => ({ launchKey: args.launchKey, itemId: args.itemId, location, status: "terminated", evidence: "native exit", outcome: "failed-no-effect" }) });
   expect(() => f.store.reserveManagerRun({ ...args, launchKey: "retry-second", target: "other" })).toThrow();
   expect(f.store.reserveManagerRun({ ...args, launchKey: "retry-second" }).created).toBe(true);
-  f.store.acceptManagerRun({ manager: args.manager, launchKey: "retry-second", location: { kind: "tern", blockId: "second", pid: 2 } });
+  f.store.acceptManagerRun({ manager: args.manager, launchKey: "retry-second", location: { terminal: "fake", paneId: "second", pid: 2 } });
   f.store.reserveManagerReview({ manager: args.manager, launchKey: "retry-second", reviewId: "second-review", head });
   f.store.bindManagerReview({ manager: args.manager, reviewId: "second-review", reviewerId: "reviewer-2", invocationId: "job-2" });
   await f.store.settleManagerReview({ manager: args.manager, reviewId: "second-review", verify: async () => ({ reviewId: "second-review", launchKey: "retry-second", head, reviewerId: "reviewer-2", invocationId: "job-2", verdict: "changes-requested" }) });

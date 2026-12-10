@@ -88,6 +88,7 @@ function unavailable(name: string): never {
 const stopReason: string = "Startup aborted this turn";
 const taskNotification: RegExp = /^<task-notification>/;
 const startupCommand: RegExp = /^\/startup(?: (.*))?$/s;
+const retryCommand: RegExp = /^\/startup-retry\s*$/;
 
 export function createClaudeHost(input: Readonly<{
   sessionId: string;
@@ -254,6 +255,11 @@ export function createClaudeHost(input: Readonly<{
       handled = results.some((result) => z.object({ handled: z.literal(true) }).safeParse(result).success);
       const startup: Command | undefined = commands.get("startup");
       if (!handled && startup !== undefined) await startup.handler(command[1] ?? "", root);
+    } else if (retryCommand.test(prompt) && commands.has("startup-retry")) {
+      if (opened) consumed.add(promptId);
+      else folded.push(prompt);
+      await commands.get("startup-retry")?.handler("", root);
+      handled = true;
     } else if (!taskNotification.test(prompt)) await emit("input_submitted", { text: prompt, source: "interactive" }, root);
     if (opened && !abortPending && !handled) {
       const systemPrompt: readonly unknown[] = await chain("before_agent_start", "systemPrompt", [], root);

@@ -4,8 +4,7 @@ import { existsSync } from "node:fs";
 import { join } from "node:path";
 import { z } from "zod";
 import { openCoordinator, serveCoordinator, type Coordinator } from "./src/coordinator";
-import { createHerdrRuntime, runHerdrCommand, type HerdrRuntime } from "./src/herdr-runtime";
-import { createTernCommandRunner, createTernRuntime, ternParentPid, type TernRuntime } from "./src/tern-runtime";
+import { createTerminalRuntime, type TerminalRuntime } from "./src/terminal-runtime";
 import { openStore, type StartupStore } from "./src/store";
 import { readPrivateJson, parseRuntimeHostConfig, rebindSchema, type RuntimeHostConfig } from "./src/v7-launch";
 
@@ -18,13 +17,11 @@ function report(config: RuntimeHostConfig, operation: string, error: unknown): v
   const detail: string = (error instanceof Error ? error.message : String(error)).replaceAll(config.managerCredential, "[redacted]");
   process.stderr.write(JSON.stringify({ level: "error", component: "startup-v7-runtime", startup: config.name, operation, error: detail, observedAt: Date.now() }) + "\n");
 }
-export async function startRuntimeHost(input: RuntimeHostConfig): Promise<RuntimeHost> {
+export async function startRuntimeHost(input: RuntimeHostConfig, terminal?: TerminalRuntime): Promise<RuntimeHost> {
   const config: RuntimeHostConfig = parseRuntimeHostConfig(input);
-  if ("backend" in config && config.backend === "tern" && "harness" in config)
-    throw new Error("Tern Startup requires OMP; Claude lifecycle attestation is unavailable");
   const rebindPath = join(config.startupRoot, "runtime-rebind.json");
   const rebind = existsSync(rebindPath) ? rebindSchema.parse(readPrivateJson(rebindPath)) : null;
-  if (rebind !== null && (!("backend" in config) || config.managerPid !== rebind.newPid || config.managerInstance !== rebind.newInstance))
+  if (rebind !== null && (config.managerPid !== rebind.newPid || config.managerInstance !== rebind.newInstance))
     throw new Error("Manager rebind journal does not match the runtime configuration");
   const store = openStore({
     path: join(config.startupRoot, "staff.sqlite"),
@@ -32,24 +29,16 @@ export async function startRuntimeHost(input: RuntimeHostConfig): Promise<Runtim
     owner: { id: randomUUID(), managerGeneration: config.ownerGeneration, leaseMs: 60000 }, now: Date.now,
     ...(rebind === null ? {} : { expectedControl: { ownerEpoch: rebind.ownerEpoch, revision: rebind.revision } }),
   });
-  if ("backend" in config) {
-    const tern = createTernRuntime({ binary: config.ternBinary, window: config.ternWindow, sessionId: config.ternSession,
-      run: createTernCommandRunner({ socket: config.ternSocket, timeoutMs: 35000 }), parentPid: ternParentPid });
-    return serveRuntimeHost({ config, store, tern });
-  }
-  const herdr = createHerdrRuntime({ session: config.herdrSession, workspaceId: config.workspaceId, binary: config.herdrBinary, run: runHerdrCommand });
-  return serveRuntimeHost({ config, store, herdr });
+  return serveRuntimeHost({ config, store, terminal: terminal ?? createTerminalRuntime({ terminal: config.terminal, selfPaneId: config.managerPaneId }) });
 }
-export async function serveRuntimeHost(input: Readonly<{ config: RuntimeHostConfig; store: StartupStore } & ({ herdr: HerdrRuntime } | { tern: TernRuntime })>): Promise<RuntimeHost> {
+export async function serveRuntimeHost(input: Readonly<{ config: RuntimeHostConfig; store: StartupStore; terminal: TerminalRuntime }>): Promise<RuntimeHost> {
   const { config, store } = input;
   const snapshot = store.snapshot();
   if (snapshot.duties.length > 0) {
     store.close();
     throw new Error("Configured V6 duties require explicit migration; V7 does not omit or assume repair authority");
   }
-  const coordinator: Coordinator = "tern" in input
-    ? openCoordinator({ store, tern: input.tern, config, now: Date.now })
-    : openCoordinator({ store, herdr: input.herdr, config, now: Date.now });
+  const coordinator: Coordinator = openCoordinator({ store, terminal: input.terminal, config, now: Date.now });
   let startupFailure: string | null = null;
   const endpoint: Coordinator = {
     ...coordinator,

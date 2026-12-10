@@ -12,16 +12,18 @@ import { bootSelection, parseBootCommand, persistBinding } from "../src/boot";
 import { connectEmployee } from "../src/employee-client";
 import { loadProfile } from "../src/profiles";
 import { startRuntimeHost } from "../runtime-host";
-import { openStore } from "../src/store";
+import { openStore, readOwnerControl } from "../src/store";
 import { openCoordinator, serveCoordinator } from "../src/coordinator";
-import type { HerdrObservation, HerdrRuntime } from "../src/herdr-runtime";
+import { createCommandRunner, createTerminalRuntime, detectTerminal, type CommandRunner, type PaneRef, type TerminalRuntime } from "../src/terminal-runtime";
+import { createFakeTerminal, type FakeTerminal } from "./support/fake-terminal";
+import { fakeWorkersState, fakeWorkersStateVariable, type FakeWorkersState } from "./support/fake-workers-cli";
 const taskSetting = { get: () => 6 };
 mock.module("@oh-my-pi/pi-coding-agent/task/settings", () => ({ cfgTaskBatch: taskSetting, cfgTaskEnableEffort: taskSetting, cfgTaskIsolationEnabled: taskSetting, cfgTaskMaxConcurrency: taskSetting }));
-const { installLaunchedEmployee, installStartupV7, integrationPath } = await import("../v7");
+const { installStartupV7 } = await import("../v7");
 const { assertNativeTranscript, nativeRoot } = await import("../src/employee-entry");
 const { installLaunchedEmployeeWith } = await import("../src/employee-entry");
-const omp = { harness: "omp", root: nativeRoot, integration: integrationPath } as const;
-import { launchRuntimeHost, managerProcessInstance, parseRuntimeHostConfig, type RuntimeHostConfig } from "../src/v7-launch";
+const omp = { harness: "omp", root: nativeRoot } as const;
+import { launchRuntimeHost, managerProcessInstance, parseRuntimeHostConfig, RuntimeLaunchError, type RuntimeHostConfig } from "../src/v7-launch";
 
 type TestNativeSchema = ReturnType<HostAPI["zod"]["object"]>;
 const publicToolProperties = {
@@ -96,8 +98,9 @@ const testSchemaBuilder: HostAPI["zod"] = {
   enum: (values) => testNativeSchema({ type: "string", enum: [...values] }),
 };
 
-const cleanup: (() => void)[] = [];
-afterEach(() => { for (const close of cleanup.splice(0).reverse()) close(); });
+const cleanup: (() => void | Promise<void>)[] = [];
+afterEach(async () => { for (const close of cleanup.splice(0).reverse()) await close(); });
+const fakeWorkersCli: string = join(import.meta.dir, "support", "fake-workers-cli.ts");
 function fixture() {
   return fixtureFor("default");
 }
@@ -192,10 +195,10 @@ function fixtureFor(ompProfile: string) {
     }
     return value;
   }
-  const integration: string = join(root, "herdr-omp-agent-state.ts");
-  writeFileSync(integration, "// installed by herdr\n// HERDR_INTEGRATION_ID=omp\n// HERDR_INTEGRATION_VERSION=10\n");
+  let pane: PaneRef | Error = { terminal: "fake", paneId: "p1" };
+  const detect = async (): Promise<PaneRef> => { if (pane instanceof Error) throw pane; return pane; };
   const environment: Record<string, string | undefined> = {
-    HERDR_ENV: "1", HERDR_SESSION: "fixture", HERDR_PANE_ID: "w1:p1", HERDR_WORKSPACE_ID: "w1", OMP_PROFILE: ompProfile === "default" ? "" : ompProfile, STARTUP_HERDR_OMP_EXTENSION: integration,
+    OMP_PROFILE: ompProfile === "default" ? "" : ompProfile,
     JP_SKILLS_HOME: skillsHome, STARTUP_ROOT: startupRoot, HOME: ompHome, CLAUDE_CONFIG_DIR: startupRoot, XDG_CONFIG_HOME: configHome,
   };
   function useEnvironment(): void {
@@ -217,15 +220,30 @@ function fixtureFor(ompProfile: string) {
     useEnvironment();
     return path;
   }
-  return { handlers, disconnect: () => { for (const channel of channels) channel.close(); }, root, skillsRoot, skillsHome, configHome, ompHome, agentDirectory, cwd, file, ctx, host, tools, commands, messages, requests, admissions, pollReports, socketPath, environment, useEnvironment, manifest, emit, getAborts: () => aborts, setProjection(value: string) { projection = value; }, setAvailable(value: boolean) { available = value; }, setCommandResponse(value: Response) { commandResponse = value; } };
+  return { handlers, detect, setPane(value: PaneRef | Error): void { pane = value; }, disconnect: () => { for (const channel of channels) channel.close(); }, root, skillsRoot, skillsHome, configHome, ompHome, agentDirectory, cwd, file, ctx, host, tools, commands, messages, requests, admissions, pollReports, socketPath, environment, useEnvironment, manifest, emit, getAborts: () => aborts, setProjection(value: string) { projection = value; }, setAvailable(value: boolean) { available = value; }, setCommandResponse(value: Response) { commandResponse = value; } };
 }
 function entryRoots(f: ReturnType<typeof fixture>, startupRoot: string | null = f.environment.STARTUP_ROOT ?? null) {
   if (startupRoot !== null) {
     f.environment.STARTUP_ROOT = startupRoot;
     f.environment.CLAUDE_CONFIG_DIR = startupRoot;
   }
-  return { skillsHome: f.skillsHome, startupRoot, skillsRoot: f.skillsRoot };
+  return { skillsHome: f.skillsHome, startupRoot, skillsRoot: f.skillsRoot, detect: f.detect };
 }
+function useFakeWorkers(f: ReturnType<typeof fixture>, state: Partial<FakeWorkersState>): Readonly<{ path: string; run: CommandRunner }> {
+  const bin: string = join(f.root, "workers-bin");
+  mkdirSync(bin, { recursive: true });
+  writeFileSync(join(bin, "python3"), `#!/bin/sh\nshift\nexec '${process.execPath}' '${fakeWorkersCli}' "$@"\n`, { mode: 0o700 });
+  const path: string = join(f.root, "workers-state.json");
+  writeFileSync(path, JSON.stringify(fakeWorkersState(state)), { mode: 0o600 });
+  f.environment.PATH = `${bin}:${process.env.PATH ?? ""}`;
+  f.environment[fakeWorkersStateVariable] = path;
+  const command: CommandRunner = createCommandRunner({ timeoutMs: 10000 });
+  return { path, run: (argv) => command(["/usr/bin/env", `${fakeWorkersStateVariable}=${path}`, process.execPath, fakeWorkersCli, ...argv.slice(2)]) };
+}
+function managerTerminal(): FakeTerminal {
+  return createFakeTerminal({ selfPaneId: "p1", selfPid: process.pid });
+}
+const idleRoot = (paneId: string, sessionId: string) => ({ paneId, pid: process.pid, sessionId, phase: "idle", pendingMessages: false }) as const;
 function bindRuntimeFixture(f: ReturnType<typeof fixture>, config: RuntimeHostConfig): void {
   const selection = bootSelection({ cwd: f.cwd, skillsHome: config.skillsHome, startupRoot: config.startupRoot, skillsRoot: f.skillsRoot, host: hostname(), managerSession: config.managerSession, command: parseBootCommand(`new ${config.name}`), explicitName: null, executionLimit: null });
   if (selection === null) throw new Error("Missing fixture Startup selection");
@@ -273,7 +291,7 @@ test("employee reattachment restores a provider pause even after a gated turn wa
     { type: "message", message: { role: "assistant", stopReason: "error", errorMessage: "Weekly budget exhausted" } },
     { type: "message", message: { role: "assistant", stopReason: "aborted" } },
   ].map((row) => JSON.stringify(row)).join("\n") + "\n");
-  installLaunchedEmployee(f.host, f.manifest("dev"));
+  installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
   await f.emit("session_start", {}, f.ctx);
   expect(f.admissions).toHaveLength(1);
   expect(z.object({ report: z.unknown() }).parse(f.pollReports[0]).report).toMatchObject({ status: "available", nativeSession: f.file, agentSessionId: "native-root", model: { id: "gpt-5.2" }, configuredEffort: "auto", effectiveEffort: "high", availableModels: [{ provider: "openai", id: "gpt-5.2" }], availableEfforts: ["low", "high"] });
@@ -334,10 +352,10 @@ test("manager resume retries a failed initial poll in the same root and stops it
 
 test("launched root verifies source and transcript before admission, exposes dedicated tools and preserves interactive input", async () => {
   const f = fixture(); f.useEnvironment();
-  installLaunchedEmployee(f.host, f.manifest("dev"));
+  installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
   await f.emit("session_start", {}, f.ctx);
   expect(f.admissions).toHaveLength(1);
-  expect(f.admissions[0]).toMatchObject({ nativeSession: f.file, paneId: "w1:p1", credential: "private-credential" });
+  expect(f.admissions[0]).toMatchObject({ nativeSession: f.file, paneId: "p1", credential: "private-credential" });
   expect(f.tools.has("task")).toBe(false);
   for (const [name, properties] of Object.entries(publicToolProperties)) {
     const tool = f.tools.get(name);
@@ -363,11 +381,23 @@ test("launched root verifies source and transcript before admission, exposes ded
   expect(JSON.stringify(f.messages)).not.toContain("private-");
 });
 
-test("employee admission does not require unused session, workspace or profile environment variables", async () => {
+test("a launched employee finds its own pane through the registry before admission", async () => {
   const f = fixture();
-  for (const key of ["HERDR_SESSION", "STARTUP_HERDR_SESSION", "HERDR_WORKSPACE_ID", "OMP_PROFILE"]) f.environment[key] = undefined;
-  f.useEnvironment();
+  const workers = useFakeWorkers(f, { self: "p1", panes: { p1: { pid: process.pid } } });
+  const { installLaunchedEmployee } = await import("../src/employee-entry");
   installLaunchedEmployee(f.host, f.manifest("dev"));
+  await f.emit("session_start", {}, f.ctx);
+  expect(f.messages.some((message) => message.includes("boot blocked"))).toBe(false);
+  expect(f.admissions).toHaveLength(1);
+  expect(f.admissions[0]).toMatchObject({ nativeSession: f.file, paneId: "p1", pid: process.pid });
+  expect(z.object({ calls: z.array(z.array(z.string())) }).parse(JSON.parse(readFileSync(workers.path, "utf8"))).calls).toContainEqual(["detect"]);
+});
+
+test("employee admission does not require an unused profile environment variable", async () => {
+  const f = fixture();
+  f.environment.OMP_PROFILE = undefined;
+  f.useEnvironment();
+  installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
   await f.emit("session_start", {}, f.ctx);
   expect(f.admissions).toHaveLength(1);
   expect(f.messages.some((message) => message.includes("boot blocked"))).toBe(false);
@@ -379,7 +409,7 @@ test("employee boot errors are contained and retry admission on the next native 
   const source = join(f.skillsRoot, "skills/jp-startup-role-dev/SKILL.md");
   const original = readFileSync(source, "utf8");
   writeFileSync(source, "changed source");
-  installLaunchedEmployee(f.host, path);
+  installLaunchedEmployeeWith(f.host, path, nativeRoot, f.detect);
   await expect(f.emit("session_start", {}, f.ctx)).resolves.toBeUndefined();
   expect(f.messages.join("\n")).toContain("source");
   expect(f.requests.at(-1)).toMatchObject({ credential: "private-credential", error: expect.stringContaining("source") });
@@ -395,7 +425,7 @@ test("automatic employee admission retry retires the failed bridge and stops ret
   const scheduled: Readonly<{ callback: () => void; ms: number }>[] = [];
   const context: NativeContext = { ...f.ctx, setInterval(callback, ms) { scheduled.push({ callback, ms }); return f.ctx.setInterval(callback, ms); } };
   f.setAvailable(false);
-  installLaunchedEmployee(f.host, f.manifest("dev"));
+  installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
   await f.emit("session_start", {}, context);
   expect(f.admissions).toHaveLength(1);
   expect(f.messages.join("\n")).toContain("HTTP 503");
@@ -425,7 +455,7 @@ test("coordinator and failure-report outages remain visible and recoverable", as
   const original = readFileSync(path, "utf8");
   const manifest = z.record(z.string(), z.json()).parse(JSON.parse(original));
   writeFileSync(path, JSON.stringify({ ...manifest, socketPath: join(f.root, "offline.sock") }));
-  installLaunchedEmployee(f.host, path);
+  installLaunchedEmployeeWith(f.host, path, nativeRoot, f.detect);
   await expect(f.emit("session_start", {}, f.ctx)).resolves.toBeUndefined();
   expect(f.messages.join("\n")).toContain("boot failure reporting failed");
   expect(f.messages.join("\n")).not.toContain("private-credential");
@@ -446,85 +476,22 @@ test("missing OMP profile means the native default profile for a manager", async
   expect(f.admissions).toHaveLength(1);
 });
 
-test.each([null, "fixture"])("manager resolves absent Herdr environment from the CLI in session %s", async (session: string | null) => {
+test("manager boots in the detected terminal pane and admits with its own process", async () => {
   const f = fixture();
-  const binary = join(f.root, "herdr");
-  writeFileSync(binary, `#!/usr/bin/env bun\nconst args = process.argv.slice(2);\nconsole.log(JSON.stringify(args.includes("status") ? { session: ${JSON.stringify(session)} } : { result: { type: "pane_current", pane: { pane_id: "w1:p1", workspace_id: "w1" } } }));\n`, { mode: 0o700 });
-  for (const key of ["HERDR_ENV", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID", "HERDR_SESSION", "STARTUP_HERDR_SESSION"]) f.environment[key] = undefined;
-  f.environment.HERDR_BIN_PATH = binary;
+  f.setPane({ terminal: "other", paneId: "p7" });
   const launched: RuntimeHostConfig[] = [];
   installStartupV7(f.host, { ...omp, ...entryRoots(f), nativeLimit: () => 6, environment: f.environment, launch: async (config) => { launched.push(config); return { ...config, socketPath: f.socketPath }; } });
-  await f.emit("input", { text: "/startup new recovered", source: "interactive", images: [] }, f.ctx);
+  await f.emit("input", { text: "/startup new detected", source: "interactive", images: [] }, f.ctx);
   expect(f.messages.some((message) => message.includes("boot blocked"))).toBe(false);
-  expect(launched[0]).toMatchObject({ managerPaneId: "w1:p1", workspaceId: "w1", herdrSession: session ?? "default" });
-  expect(f.admissions).toHaveLength(1);
-});
-
-function useTern(f: ReturnType<typeof fixture>): string {
-  const binary = join(f.root, "tern");
-  writeFileSync(binary, `#!${process.execPath}
-const args = process.argv.slice(2);
-if (args[0] !== "inspect" || !args.includes("--window") || !args.includes("--json")) process.exit(2);
-console.log(JSON.stringify({ sessions: [{ id: 12, tabs: [{ id: 13, blocks: [{ id: 14, live: true }] }] }] }));
-`, { mode: 0o700 });
-  f.environment.TERN_PANE = "14";
-  f.environment.TERN_WINDOW_KEY = "";
-  f.environment.TERN_PANE_SOCKET = join(f.root, "tern.sock");
-  f.environment.TERN_BIN_PATH = binary;
-  f.environment.STARTUP_HERDR_OMP_EXTENSION = undefined;
-  return binary;
-}
-
-test("Tern manager selects its verified pane without Herdr integration", async () => {
-  const f = fixture();
-  const binary = useTern(f);
-  const launched: RuntimeHostConfig[] = [];
-  installStartupV7(f.host, { ...omp, ...entryRoots(f), nativeLimit: () => 6, environment: f.environment, integration: () => { throw new Error("Herdr integration must not be read"); }, launch: async (config) => { launched.push(config); return { ...config, socketPath: f.socketPath }; } });
-  await f.emit("input", { text: "/startup new ternco", source: "interactive", images: [] }, f.ctx);
-  expect(f.messages.join("\n")).not.toContain("boot blocked");
   expect(launched).toHaveLength(1);
-  expect(launched[0]).toMatchObject({ backend: "tern", ternSession: "12", ternWindow: "", ternSocket: join(f.root, "tern.sock"), ternBinary: binary, managerPaneId: "14", managerPid: process.pid, managerSession: "native-root", profile: "default" });
-  expect(f.admissions[0]).toMatchObject({ paneId: "14" });
+  expect(launched[0]).toMatchObject({ terminal: "other", managerPaneId: "p7", managerPid: process.pid, managerInstance: managerProcessInstance, managerSession: "native-root", profile: "default" });
+  expect(f.admissions[0]).toMatchObject({ paneId: "p7", pid: process.pid, agentSessionId: "native-root" });
 });
 
-test("Tern rejects Claude before mutating Startup state", async () => {
+test("manager restart requires explicit retry authorization even when PID is reused", async () => {
   const f = fixture();
-  useTern(f);
-  let launched = false;
-  installStartupV7(f.host, { ...claudeEntry(f), ...entryRoots(f), nativeLimit: () => 6, environment: f.environment, launch: async (config) => { launched = true; return config; } });
-  await f.emit("input", { text: "/startup new ternclaude", source: "interactive", images: [] }, f.ctx);
-  expect(f.messages.join("\n")).toContain("Tern Startup currently requires the native OMP root lifecycle");
-  expect(launched).toBe(false);
-  expect(f.admissions).toHaveLength(0);
-  expect(existsSync(join(f.environment.STARTUP_ROOT!, "runtime-config.json"))).toBe(false);
-});
-
-test("Tern manager reconnects the saved same-process identity and credential", async () => {
-  const f = fixture();
-  const binary = useTern(f);
-  const { config: legacy } = runtimeFixture(f);
-  if ("backend" in legacy) throw new Error("Expected legacy Herdr fixture");
-  const { herdrSession, workspaceId, herdrBinary, herdrIntegration, ...common } = legacy;
-  void herdrSession; void workspaceId; void herdrBinary; void herdrIntegration;
-  const config = parseRuntimeHostConfig({ ...common, socketPath: f.socketPath, managerPaneId: "14", backend: "tern", ternSession: "12", ternWindow: "", ternSocket: join(f.root, "tern.sock"), ternBinary: binary, managerPid: process.pid, managerInstance: managerProcessInstance });
-  mkdirSync(config.stateDirectory, { recursive: true, mode: 0o700 });
-  bindRuntimeFixture(f, config);
-  writeFileSync(join(config.stateDirectory, "runtime-config.json"), JSON.stringify(config), { mode: 0o600 });
-  const launched: RuntimeHostConfig[] = [];
-  installStartupV7(f.host, { ...omp, ...entryRoots(f, config.startupRoot), nativeLimit: () => 6, environment: f.environment, integration: () => { throw new Error("Herdr integration must not be read"); }, launch: async (saved) => { launched.push(saved); return saved; } });
-  await f.emit("session_start", {}, f.ctx);
-  expect(launched).toEqual([config]);
-  expect(f.admissions[0]).toMatchObject({ paneId: "14", credential: config.managerCredential });
-});
-
-test("Tern manager restart requires explicit retry authorization even when PID is reused", async () => {
-  const f = fixture();
-  const { config: legacy } = runtimeFixture(f);
-  const binary = useTern(f);
-  if ("backend" in legacy) throw new Error("Expected legacy Herdr fixture");
-  const { herdrSession, workspaceId, herdrBinary, herdrIntegration, ...common } = legacy;
-  void herdrSession; void workspaceId; void herdrBinary; void herdrIntegration;
-  const config = parseRuntimeHostConfig({ ...common, socketPath: f.socketPath, managerPaneId: "14", backend: "tern", ternSession: "12", ternWindow: "", ternSocket: join(f.root, "tern.sock"), ternBinary: binary, managerPid: process.pid, managerInstance: randomUUID() });
+  const { config: initial } = runtimeFixture(f);
+  const config = parseRuntimeHostConfig({ ...initial, socketPath: f.socketPath, managerInstance: randomUUID() });
   mkdirSync(config.stateDirectory, { recursive: true, mode: 0o700 });
   bindRuntimeFixture(f, config);
   writeFileSync(join(config.stateDirectory, "runtime-config.json"), JSON.stringify(config), { mode: 0o600 });
@@ -539,24 +506,14 @@ test("Tern manager restart requires explicit retry authorization even when PID i
   expect(calls).toEqual([true]);
 });
 
-test.each(["session", "window", "socket", "pane", "backend"] as const)("Tern manager resume refuses changed %s identity", async (changed) => {
+test.each(["terminal", "pane"] as const)("manager resume refuses a changed detected %s", async (changed) => {
   const f = fixture();
-  const { config: legacy } = runtimeFixture(f);
-  const binary = useTern(f);
-  if ("backend" in legacy) throw new Error("Expected legacy Herdr fixture");
-  const { herdrSession, workspaceId, herdrBinary, herdrIntegration, ...common } = legacy;
-  void herdrSession; void workspaceId; void herdrBinary; void herdrIntegration;
-  const base = { ...common, socketPath: f.socketPath, boundRoot: realpathSync(f.cwd), skillsRoot: realpathSync(f.skillsRoot), managerPaneId: "14", backend: "tern", ternSession: "12", ternWindow: "", ternSocket: join(f.root, "tern.sock"), ternBinary: binary, managerPid: process.pid, managerInstance: managerProcessInstance };
-  const config = changed === "backend" ? { ...legacy, socketPath: f.socketPath } : {
-    ...base,
-    ...(changed === "session" ? { ternSession: "15" } : {}),
-    ...(changed === "window" ? { ternWindow: "other" } : {}),
-    ...(changed === "socket" ? { ternSocket: join(f.root, "other.sock") } : {}),
-    ...(changed === "pane" ? { managerPaneId: "15" } : {}),
-  };
+  const { config: initial } = runtimeFixture(f);
+  const config = { ...initial, socketPath: f.socketPath, boundRoot: realpathSync(f.cwd), skillsRoot: realpathSync(f.skillsRoot) };
   mkdirSync(config.stateDirectory, { recursive: true, mode: 0o700 });
-  bindRuntimeFixture(f, parseRuntimeHostConfig(config));
+  bindRuntimeFixture(f, config);
   writeFileSync(join(config.stateDirectory, "runtime-config.json"), JSON.stringify(config), { mode: 0o600 });
+  f.setPane(changed === "terminal" ? { terminal: "other", paneId: config.managerPaneId } : { terminal: config.terminal, paneId: "p9" });
   let launched = false;
   installStartupV7(f.host, { ...omp, ...entryRoots(f, config.startupRoot), nativeLimit: () => 6, environment: f.environment, launch: async (saved) => { launched = true; return saved; } });
   await f.emit("session_start", {}, f.ctx);
@@ -565,23 +522,24 @@ test.each(["session", "window", "socket", "pane", "backend"] as const)("Tern man
   expect(f.messages.join("\n")).toContain("saved manager");
 });
 
-test.each(["exit", "json", "shape"])("Herdr CLI %s failure is handled and a corrected boot can retry in the same pane", async (kind: string) => {
+test.each([
+  ["exit", { replies: { detect: { exit: 33, stdout: "", stderr: "registry unavailable" } } }, "registry unavailable"],
+  ["json", { replies: { detect: { exit: 0, stdout: "invalid-json" } } }, "invalid JSON"],
+  ["shape", { replies: { detect: { exit: 0, stdout: "{}" } } }, "unexpected reply"],
+  ["unregistered", { terminal: null }, "No registered terminal matches"],
+] as const)("terminal detection %s failure is handled and a corrected boot can retry in the same pane", async (_kind, state, message) => {
   const f = fixture();
-  const binary = join(f.root, "herdr");
-  const failure = kind === "exit" ? 'console.error("socket unavailable"); process.exit(33);' : kind === "json" ? 'console.log("invalid-json");' : 'console.log("{}");';
-  writeFileSync(binary, `#!/usr/bin/env bun\n${failure}\n`, { mode: 0o700 });
-  f.environment.HERDR_SESSION = undefined;
-  f.environment.STARTUP_HERDR_SESSION = undefined;
-  f.environment.HERDR_BIN_PATH = binary;
-  installStartupV7(f.host, { ...omp, ...entryRoots(f), nativeLimit: () => 6, environment: f.environment, launch: async (config) => ({ ...config, socketPath: f.socketPath }) });
+  const workers = useFakeWorkers(f, state);
+  installStartupV7(f.host, { ...omp, ...entryRoots(f), detect: () => detectTerminal({ run: workers.run }), nativeLimit: () => 6, environment: f.environment, launch: async (config) => ({ ...config, socketPath: f.socketPath }) });
   const command = f.commands.get("startup");
   if (!command) throw new Error("Missing Startup command");
   await expect(command.handler("new corrected", f.ctx)).resolves.toBeUndefined();
-  expect(f.messages.join("\n")).toContain(kind === "exit" ? "command_failed" : "invalid_response");
+  expect(f.messages.join("\n")).toContain(message);
   expect(f.admissions).toHaveLength(0);
-  writeFileSync(binary, '#!/usr/bin/env bun\nconsole.log(JSON.stringify(process.argv.includes("status") ? { session: null } : { result: { type: "pane_current", pane: { pane_id: "w1:p1", workspace_id: "w1" } } }));\n');
+  writeFileSync(workers.path, JSON.stringify(fakeWorkersState({ self: "p1" })), { mode: 0o600 });
   await command.handler("new corrected", f.ctx);
   expect(f.admissions).toHaveLength(1);
+  expect(f.admissions[0]).toMatchObject({ paneId: "p1" });
 });
 
 test("modified canonical source and parented transcript fail before any credential admission", async () => {
@@ -590,7 +548,7 @@ test("modified canonical source and parented transcript fail before any credenti
     const manifest = f.manifest("dev");
     if (kind === "source") writeFileSync(join(f.skillsRoot, "skills/jp-startup-role-dev/SKILL.md"), "changed source");
     else writeFileSync(f.file, JSON.stringify({ type: "session", id: "native-root", parentSession: "/other-root.jsonl" }) + "\n");
-    installLaunchedEmployee(f.host, manifest);
+    installLaunchedEmployeeWith(f.host, manifest, nativeRoot, f.detect);
     await expect(f.emit("session_start", {}, f.ctx)).resolves.toBeUndefined();
     expect(f.messages.join("\n")).toContain(kind === "source" ? "source" : "parented");
     expect(f.admissions).toHaveLength(0);
@@ -606,7 +564,7 @@ test("manager boot preserves native command work and binds independent runtime c
   });
   await f.emit("input", { text: "/startup new alpha --  fix exact work  ", source: "interactive", images: [] }, f.ctx);
   expect(launched).toHaveLength(1);
-  expect(launched[0]).toMatchObject({ managerSession: "native-root", managerFile: f.file, managerPaneId: "w1:p1", herdrSession: "fixture", workspaceId: "w1", profile: "default", skillsHome: f.skillsHome, startupRoot: f.environment.STARTUP_ROOT, ownerGeneration: 1 });
+  expect(launched[0]).toMatchObject({ managerSession: "native-root", managerFile: f.file, terminal: "fake", managerPaneId: "p1", managerPid: process.pid, profile: "default", skillsHome: f.skillsHome, startupRoot: f.environment.STARTUP_ROOT, ownerGeneration: 1 });
   expect(existsSync(join(f.cwd, "AGENTS.md"))).toBe(false);
   expect(existsSync(join(f.cwd, "CLAUDE.md"))).toBe(false);
   expect(existsSync(join(launched[0]!.startupRoot, "binding.json"))).toBe(true);
@@ -681,8 +639,8 @@ test("existing live runtime intent is reused without spawning a duplicate host",
   mkdirSync(stateDirectory, { mode: 0o700 });
   const config: RuntimeHostConfig = {
     name: "alpha", skillsHome: f.skillsHome, startupRoot: stateDirectory, stateDirectory, boundRoot: f.cwd, skillsRoot: f.skillsRoot,
-    socketPath: join(stateDirectory, "runtime.sock"), profile: "default", managerSession: "native-root", managerFile: f.file, managerPaneId: "w1:p1", managerCredential: "private-credential",
-    herdrSession: "fixture", workspaceId: "w1", herdrBinary: "/must-not-run", herdrIntegration: f.environment.STARTUP_HERDR_OMP_EXTENSION ?? "", ownerGeneration: 1,
+    socketPath: join(stateDirectory, "runtime.sock"), profile: "default", managerSession: "native-root", managerFile: f.file, managerPaneId: "p1", managerCredential: "private-credential",
+    terminal: "fake", managerPid: process.pid, managerInstance: managerProcessInstance, ownerGeneration: 1,
     policy: { tickMs: 100, paCadenceMs: 1000, progressDeadlineMs: 3000, connectionDeadlineMs: 1000, executionLimit: 4 },
   };
   writeFileSync(join(stateDirectory, "runtime-config.json"), JSON.stringify(config), { mode: 0o600 });
@@ -694,73 +652,35 @@ test("existing live runtime intent is reused without spawning a duplicate host",
 });
 
 
-function runtimeFixture(f: ReturnType<typeof fixture>): Readonly<{ config: RuntimeHostConfig; stateFile: string }> {
+function runtimeFixture(f: ReturnType<typeof fixture>): Readonly<{ config: RuntimeHostConfig; terminal: FakeTerminal }> {
   return harnessRuntimeFixture(f, "omp");
 }
-function harnessRuntimeFixture(f: ReturnType<typeof fixture>, harness: "omp" | "claude"): Readonly<{ config: RuntimeHostConfig; stateFile: string }> {
+function harnessRuntimeFixture(f: ReturnType<typeof fixture>, harness: "omp" | "claude"): Readonly<{ config: RuntimeHostConfig; terminal: FakeTerminal }> {
   const skillsHome: string = f.skillsHome;
   const startupRoot: string = join(skillsHome, "startup", "alpha");
   const stateDirectory: string = startupRoot;
   const socketPath: string = join(startupRoot, "runtime.sock");
   if (harness === "claude") {
-    mkdirSync(join(startupRoot, "hooks"), { recursive: true, mode: 0o700 });
-    const hook = join(startupRoot, "hooks", "herdr-agent-state.sh");
-    writeFileSync(hook, "# HERDR_INTEGRATION_ID=claude\n# HERDR_INTEGRATION_VERSION=11\n", { mode: 0o600 });
-    writeFileSync(join(startupRoot, "settings.json"), JSON.stringify({ hooks: { SessionStart: [{ hooks: [{ type: "command", command: hook }] }] } }), { mode: 0o600 });
+    mkdirSync(startupRoot, { recursive: true, mode: 0o700 });
     writeFileSync(join(startupRoot, ".claude.json"), JSON.stringify({ projects: { [f.cwd]: { hasTrustDialogAccepted: true } } }), { mode: 0o600 });
   }
-  const stateFile: string = join(f.root, "fake-herdr-state.json");
-  const fake: string = join(f.root, "fake-herdr");
-  const script: string = `#!${process.execPath}
-import { readFileSync, writeFileSync } from "node:fs";
-const args = process.argv.slice(2).slice(2);
-const file = ${JSON.stringify(f.file)};
-const stateFile = ${JSON.stringify(stateFile)};
-const state = JSON.parse(readFileSync(stateFile, "utf8"));
-const location = { workspace_id: "w1", tab_id: "w1:t2", pane_id: "w1:p2", terminal_id: "term-2" };
-let result;
-if (args[0] === "status") result = { running: true, version: "0.9.5", protocol: 22, compatible: true, endpoint_compatible: true };
-else if (args[0] === "api") result = { protocol: 22, schema_version: 1, schemas: { success_response: { $defs: {
-  AgentInfo: { properties: { state_change_seq: { type: "integer" }, interactive_ready: { type: "boolean" }, agent_session: {} } },
-  ResponseResult: { oneOf: ["tab_created", "tab_info", "pane_info", "agent_started", "agent_list"].map((type) => ({ properties: { type: { const: type } } })) }
-} } } };
-else if (args[0] === "agent" && args[1] === "list") result = { id: "fixture", result: { type: "agent_list", agents: state.agents } };
-else if (args[0] === "tab") result = { id: "fixture", result: { type: "tab_created", tab: { workspace_id: "w1", tab_id: "w1:t2" }, root_pane: location } };
-else if (args[0] === "agent" && args[1] === "start") {
-  const health = await fetch("http://localhost/health", { unix: ${JSON.stringify(socketPath)} });
-  state.serverSeenBeforeLaunch = health.ok;
-  if (state.rejectLaunch) { process.stderr.write("Fixture PA approval blocked"); process.exit(1); }
-  const kind = ${JSON.stringify(harness)};
-  if (args[4] !== kind) throw new Error("Unexpected agent kind " + args[4]);
-  const native = kind === "claude" ? args[args.indexOf("--session-id") + 1] : ${JSON.stringify(join(f.root, "fake-pa.jsonl"))};
-  if (kind === "omp") writeFileSync(native, JSON.stringify({ type: "session", id: args[2] }) + String.fromCharCode(10));
-  const agent = { ...location, agent: kind, name: args[2], agent_status: "idle", state_change_seq: 1, interactive_ready: true, agent_session: { source: "herdr:" + kind, agent: kind, kind: kind === "claude" ? "id" : "path", value: native } };
-  state.agents.push(agent);
-  state.started = [...(state.started ?? []), args];
-  writeFileSync(stateFile, JSON.stringify(state));
-  result = { id: "fixture", result: { type: "agent_started", agent, argv: ["omp"] } };
-} else throw new Error("Unexpected fake Herdr command " + JSON.stringify(args));
-process.stdout.write(JSON.stringify(result));
-`;
-  writeFileSync(fake, script, { mode: 0o700 }); chmodSync(fake, 0o700);
-  const managerSession = harness === "claude" ? { source: "herdr:claude", agent: "claude", kind: "id", value: "native-root" } : { source: "herdr:omp", agent: "omp", kind: "path", value: f.file };
-  writeFileSync(stateFile, JSON.stringify({ agents: [{ agent: harness, name: "manager", workspace_id: "w1", tab_id: "w1:t1", pane_id: "w1:p1", terminal_id: "term-1", agent_status: "idle", state_change_seq: 1, interactive_ready: true, agent_session: managerSession }] }));
   const config: RuntimeHostConfig = {
-    name: "alpha", skillsHome, startupRoot, stateDirectory, boundRoot: f.cwd, skillsRoot: f.skillsRoot, socketPath, profile: "default", managerSession: "native-root", managerFile: harness === "claude" ? join(f.environment.STARTUP_ROOT!, "projects", "repo", "native-root.jsonl") : f.file, managerPaneId: "w1:p1", managerCredential: "private-credential",
-    herdrSession: "fixture", workspaceId: "w1", herdrBinary: fake, herdrIntegration: f.environment.STARTUP_HERDR_OMP_EXTENSION ?? "", ownerGeneration: 1,
+    name: "alpha", skillsHome, startupRoot, stateDirectory, boundRoot: f.cwd, skillsRoot: f.skillsRoot, socketPath, profile: "default", managerSession: "native-root", managerFile: harness === "claude" ? join(f.environment.STARTUP_ROOT!, "projects", "repo", "native-root.jsonl") : f.file, managerPaneId: "p1", managerCredential: "private-credential",
+    terminal: "fake", managerPid: process.pid, managerInstance: managerProcessInstance, ownerGeneration: 1,
     policy: { tickMs: 1000, paCadenceMs: 60000, progressDeadlineMs: 300000, connectionDeadlineMs: 30000, executionLimit: 8 },
   };
-  return { config: harness === "claude" ? { ...config, harness } : config, stateFile };
+  return { config: harness === "claude" ? { ...config, harness } : config, terminal: managerTerminal() };
 }
+const managerSource = (f: ReturnType<typeof fixture>) => loadProfile({ skillsRoot: f.skillsRoot, role: "manager", employeeId: "manager", generation: 1 }).source;
 
 test("production timer continues supervision during queue failures and recovers", async () => {
   const f = fixture(); f.useEnvironment();
-  const { config: initial } = runtimeFixture(f);
+  const { config: initial, terminal } = runtimeFixture(f);
   const config = { ...initial, policy: { ...initial.policy, tickMs: 10 } };
   mkdirSync(config.stateDirectory, { recursive: true, mode: 0o700 });
   const queue = join(config.stateDirectory, "queue.json");
   writeFileSync(queue, '{"rows":');
-  const runtime = await startRuntimeHost(config);
+  const runtime = await startRuntimeHost(config, terminal.runtime);
   try {
     let previous = 0;
     for (let index = 0; index < 2; index += 1) {
@@ -788,13 +708,17 @@ test("production timer continues supervision during queue failures and recovers"
 
 test("runtime serves admission before launching roots and owns separate V7 state", async () => {
   const f = fixture(); f.useEnvironment();
-  const { config, stateFile } = runtimeFixture(f);
+  const { config, terminal } = runtimeFixture(f);
   const stateDirectory: string = config.stateDirectory;
-  const runtime = await startRuntimeHost(config);
+  let serverSeenBeforeLaunch: boolean = false;
+  const runtime = await startRuntimeHost(config, { ...terminal.runtime, spawn: async (input) => {
+    serverSeenBeforeLaunch = (await fetch("http://localhost/health", { unix: config.socketPath })).ok;
+    return terminal.runtime.spawn(input);
+  } });
   try {
-    const manager = await connectEmployee({ socketPath: config.socketPath, credential: config.managerCredential, nativeSession: config.managerFile, paneId: config.managerPaneId, source: loadProfile({ skillsRoot: f.skillsRoot, role: "manager", employeeId: "manager", generation: 1 }).source });
+    const manager = await connectEmployee({ socketPath: config.socketPath, credential: config.managerCredential, nativeSession: config.managerFile, paneId: config.managerPaneId, pid: process.pid, agentSessionId: "native-root", source: managerSource(f) });
     try { await manager.request({ kind: "ensure_pa" }); } finally { manager.close(); }
-    expect(z.object({ serverSeenBeforeLaunch: z.literal(true) }).parse(JSON.parse(readFileSync(stateFile, "utf8"))).serverSeenBeforeLaunch).toBe(true);
+    expect(serverSeenBeforeLaunch).toBe(true);
     const database = new Database(join(stateDirectory, "staff.sqlite"), { readonly: true });
     try {
       const scope = z.object({ payload: z.string() }).parse(database.query("SELECT payload FROM records WHERE kind='meta' AND id='scope'").get());
@@ -805,13 +729,12 @@ test("runtime serves admission before launching roots and owns separate V7 state
 
 test("manager and assigned PA retain manager-only Startup command authority", async () => {
   const f = fixture(); f.useEnvironment();
-  const { config } = runtimeFixture(f);
-  const runtime = await startRuntimeHost(config);
+  const { config, terminal } = runtimeFixture(f);
+  const runtime = await startRuntimeHost(config, terminal.runtime);
   let manager: Awaited<ReturnType<typeof connectEmployee>> | null = null;
   let pa: Awaited<ReturnType<typeof connectEmployee>> | null = null;
   try {
-    const managerSource = loadProfile({ skillsRoot: f.skillsRoot, role: "manager", employeeId: "manager", generation: 1 }).source;
-    manager = await connectEmployee({ socketPath: config.socketPath, credential: config.managerCredential, nativeSession: config.managerFile, paneId: config.managerPaneId, source: managerSource });
+    manager = await connectEmployee({ socketPath: config.socketPath, credential: config.managerCredential, nativeSession: config.managerFile, paneId: config.managerPaneId, pid: process.pid, agentSessionId: "native-root", source: managerSource(f) });
     const managerStaff = await manager.request({ kind: "staff" });
     expect(z.object({ manager: z.object({ id: z.literal("manager") }) }).parse(managerStaff).manager.id).toBe("manager");
     await manager.request({ kind: "ensure_pa" });
@@ -822,12 +745,12 @@ test("manager and assigned PA retain manager-only Startup command authority", as
     try {
       savedPayload = z.object({ payload: z.string() }).parse(database.query("SELECT payload FROM records WHERE kind='runtimeBinding' AND json_extract(payload,'$.employeeId') != 'manager'").get()).payload;
     } finally { database.close(); }
-    const binding = z.object({ employeeId: z.string(), launchId: z.string() }).parse(JSON.parse(savedPayload));
+    const binding = z.object({ employeeId: z.string(), launchId: z.string(), paneId: z.string() }).parse(JSON.parse(savedPayload));
     const manifest = z.object({ credential: z.string(), source: sourceSchema }).parse(JSON.parse(readFileSync(join(config.stateDirectory, "launches", `${binding.launchId}.json`), "utf8")));
-    const herdrState = z.object({ agents: z.array(z.object({ name: z.string(), pane_id: z.string(), agent_session: z.object({ value: z.string() }) })) }).parse(JSON.parse(readFileSync(join(f.root, "fake-herdr-state.json"), "utf8")));
-    const paAgent = herdrState.agents.find((agent) => agent.agent_session.value !== config.managerFile);
-    if (paAgent === undefined) throw new Error(`Missing assigned PA observation for ${binding.employeeId}`);
-    pa = await connectEmployee({ socketPath: config.socketPath, credential: manifest.credential, nativeSession: paAgent.agent_session.value, paneId: paAgent.pane_id, source: manifest.source });
+    const paFile: string = join(f.root, "fake-pa.jsonl");
+    writeFileSync(paFile, JSON.stringify({ type: "session", id: "pa-session" }) + "\n");
+    terminal.setPid(binding.paneId, process.pid);
+    pa = await connectEmployee({ socketPath: config.socketPath, credential: manifest.credential, nativeSession: paFile, paneId: binding.paneId, pid: process.pid, agentSessionId: "pa-session", source: manifest.source });
     await expect(pa.request({ kind: "staff" })).rejects.toThrow("Only the manager may perform this operation");
   } finally {
     manager?.close();
@@ -839,7 +762,7 @@ test("manager and assigned PA retain manager-only Startup command authority", as
 
 test("item tools retain typed flat actions and image tools return actual native image content", async () => {
   const f = fixture(); f.useEnvironment();
-  installLaunchedEmployee(f.host, f.manifest("dev"));
+  installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
   await f.emit("session_start", {}, f.ctx);
   const item = f.tools.get("startup_item");
   const image = f.tools.get("startup_image");
@@ -853,7 +776,9 @@ test("item tools retain typed flat actions and image tools return actual native 
 
 
 test("detached runtime launches from private intent and admits manager independently of native inference", async () => {
-  const f = fixture(); f.useEnvironment();
+  const f = fixture();
+  useFakeWorkers(f, { self: "p1", panes: { p1: { pid: process.pid } } });
+  f.useEnvironment();
   const { config } = runtimeFixture(f);
   let pid: number | null = null;
   try {
@@ -864,8 +789,8 @@ test("detached runtime launches from private intent and admits manager independe
     expect(launched.managerCredential).toBe("private-credential");
     expect(statSync(join(config.stateDirectory, "runtime-config.json")).mode & 0o777).toBe(0o600);
     expect(await launchRuntimeHost({ ...config, managerCredential: "ignored-new-credential" })).toEqual(launched);
-    const client = await connectEmployee({ socketPath: config.socketPath, credential: launched.managerCredential, nativeSession: f.file, paneId: "w1:p1", source: loadProfile({ skillsRoot: f.skillsRoot, role: "manager", employeeId: "manager", generation: 1 }).source });
-    try { expect((await client.poll()).projection).toContain("Complete canonical manager persona"); }
+    const client = await connectEmployee({ socketPath: config.socketPath, credential: launched.managerCredential, nativeSession: f.file, paneId: "p1", pid: process.pid, agentSessionId: "native-root", source: managerSource(f) });
+    try { expect((await client.poll(idleRoot("p1", "native-root"))).projection).toContain("Complete canonical manager persona"); }
     finally { client.close(); }
     const logPath: string = join(config.stateDirectory, "runtime.log");
     for (let attempt: number = 0; attempt < 200; attempt++) {
@@ -885,17 +810,15 @@ test("detached runtime launches from private intent and admits manager independe
 
 test("on-demand PA launch failure preserves manager admission for retry", async () => {
   const f = fixture(); f.useEnvironment();
-  const { config, stateFile } = runtimeFixture(f);
-  const state = z.record(z.string(), z.json()).parse(JSON.parse(readFileSync(stateFile, "utf8")));
-  writeFileSync(stateFile, JSON.stringify({ ...state, rejectLaunch: true }));
-  const runtime = await startRuntimeHost(config);
+  const { config, terminal } = runtimeFixture(f);
+  terminal.failNextSpawn({ uncertain: false, message: "Fixture PA approval blocked" });
+  const runtime = await startRuntimeHost(config, terminal.runtime);
   try {
-    const client = await connectEmployee({ socketPath: config.socketPath, credential: config.managerCredential, nativeSession: f.file, paneId: "w1:p1", source: loadProfile({ skillsRoot: f.skillsRoot, role: "manager", employeeId: "manager", generation: 1 }).source });
+    const client = await connectEmployee({ socketPath: config.socketPath, credential: config.managerCredential, nativeSession: f.file, paneId: "p1", pid: process.pid, agentSessionId: "native-root", source: managerSource(f) });
     try {
       await expect(client.request({ kind: "ensure_pa" })).rejects.toThrow();
       expect((await fetch("http://localhost/health", { unix: config.socketPath })).status).toBe(200);
       expect(await client.request({ kind: "staff" })).toBeDefined();
-      writeFileSync(stateFile, JSON.stringify(state));
       expect(await client.request({ kind: "ensure_pa" })).toMatchObject({ employeeId: expect.any(String) });
     } finally { client.close(); }
   } finally { await runtime.close(); }
@@ -905,7 +828,7 @@ test("on-demand PA launch failure preserves manager admission for retry", async 
 test("handled native session-start failure still aborts and blocks unadmitted root tools", async () => {
   const f = fixture(); f.useEnvironment();
   const manifest: string = f.manifest("dev");
-  installLaunchedEmployee(f.host, manifest);
+  installLaunchedEmployeeWith(f.host, manifest, nativeRoot, f.detect);
   expect(await f.emit("tool_call", { toolName: "bash", input: { command: "before admission" } }, f.ctx)).toMatchObject({ block: true });
   writeFileSync(join(f.skillsRoot, "skills/jp-startup-role-dev/SKILL.md"), "modified source");
   await expect(f.emit("session_start", {}, f.ctx)).resolves.toBeUndefined();
@@ -920,7 +843,7 @@ test("handled native session-start failure still aborts and blocks unadmitted ro
 test("fresh native helper factories block employee tools before any root attachment", async () => {
   for (const factory of ["launched", "manager"]) {
     const f = fixture(); f.useEnvironment();
-    if (factory === "launched") installLaunchedEmployee(f.host, f.manifest("dev"));
+    if (factory === "launched") installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
     else installStartupV7(f.host, { ...omp, ...entryRoots(f), nativeLimit: () => 6, environment: f.environment, launch: async (config) => config });
     const helper: NativeContext = { ...f.ctx, agent: { id: "helper", kind: "task", parentId: "Main" } };
     await f.emit("session_start", {}, helper);
@@ -934,7 +857,7 @@ test("fresh native helper factories block employee tools before any root attachm
 
 test("named OMP profile accepted by installer is accepted by employee admission", async () => {
   const f = fixtureFor("startup.v7");
-  installLaunchedEmployee(f.host, f.manifest("dev"));
+  installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
   await f.emit("session_start", {}, f.ctx);
   expect(f.messages.some((message) => message.includes("boot blocked"))).toBe(false);
   expect(f.admissions).toHaveLength(1);
@@ -945,7 +868,7 @@ test("an employee whose actual OMP profile differs from its launch manifest is r
     const f = fixtureFor(actual);
     const path: string = f.manifest("dev");
     writeFileSync(path, JSON.stringify({ ...z.record(z.string(), z.json()).parse(JSON.parse(readFileSync(path, "utf8"))), profile: recorded }), { mode: 0o600 });
-    installLaunchedEmployee(f.host, path);
+    installLaunchedEmployeeWith(f.host, path, nativeRoot, f.detect);
     await f.emit("session_start", {}, f.ctx);
     expect(f.messages.join("\n")).toContain(`launch manifest profile ${recorded}`);
     expect(f.admissions).toHaveLength(0);
@@ -958,7 +881,7 @@ test("a named-profile employee transcript must live under that profile's agent d
   mkdirSync(join(f.ompHome, ".omp", "agent", "sessions"), { recursive: true, mode: 0o700 });
   writeFileSync(defaultTranscript, JSON.stringify({ type: "session", id: "native-root" }) + "\n");
   const altered: NativeContext = { ...f.ctx, sessionManager: { getSessionId: () => "native-root", getSessionFile: () => defaultTranscript } };
-  installLaunchedEmployeeWith(f.host, f.manifest("dev"), async () => ({ nativeSession: defaultTranscript, file: defaultTranscript, lastAssistant: undefined }));
+  installLaunchedEmployeeWith(f.host, f.manifest("dev"), async () => ({ nativeSession: defaultTranscript, file: defaultTranscript, lastAssistant: undefined }), f.detect);
   await f.emit("session_start", {}, altered);
   expect(f.admissions).toHaveLength(0);
   expect(f.messages.join("\n")).toContain("Native transcript");
@@ -1002,19 +925,9 @@ test.each(["18.8.8", "18.10.4", "19.0.0", "19.0.0-preview.1"])("native manager a
   expect(f.messages.some((message) => message.includes("boot blocked"))).toBe(false);
 });
 
-test.each([9, 10, 11])("managed Herdr integration revision %s is validated by runtime capabilities", async (revision: number) => {
-  const f = fixture();
-  const path = f.environment.STARTUP_HERDR_OMP_EXTENSION;
-  if (!path) throw new Error("Missing integration fixture");
-  writeFileSync(path, `// HERDR_INTEGRATION_ID=omp\n// HERDR_INTEGRATION_VERSION=${revision}\n`);
-  installStartupV7(f.host, { ...omp, ...entryRoots(f), nativeLimit: () => 6, environment: f.environment, launch: async (config) => ({ ...config, socketPath: f.socketPath }) });
-  await f.emit("input", { text: "/startup new capable", source: "interactive", images: [] }, f.ctx);
-  expect(f.admissions).toHaveLength(1);
-});
-
 test("native settlement accepts the result without a copied claim ID", async () => {
   const f = fixture(); f.useEnvironment();
-  installLaunchedEmployee(f.host, f.manifest("dev"));
+  installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
   await f.emit("session_start", {}, f.ctx);
   const settle = f.tools.get("startup_settle");
   if (!settle) throw new Error("Missing settlement tool");
@@ -1026,7 +939,7 @@ test("native settlement accepts the result without a copied claim ID", async () 
 
 test("duplicate native settlement errors abort once without another command and do not loop on stop", async () => {
   const f = fixture(); f.useEnvironment();
-  installLaunchedEmployee(f.host, f.manifest("dev"));
+  installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
   await f.emit("session_start", {}, f.ctx);
   f.setCommandResponse(Response.json({ error: "ClaimSettlementError", message: "Claim needs reconciliation", recovery: { code: "claim_requires_reconciliation", retryable: false, action: "Ask manager to reconcile; do not retry", employeeId: "dev-1", generation: 1, claimId: "claim" } }, { status: 409 }));
   const settle = f.tools.get("startup_settle");
@@ -1044,7 +957,7 @@ test("duplicate native settlement errors abort once without another command and 
 
 test("duplicate rejected native claims abort the turn and stop automatic continuations", async () => {
   const f = fixture(); f.useEnvironment();
-  installLaunchedEmployee(f.host, f.manifest("dev"));
+  installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
   await f.emit("session_start", {}, f.ctx);
   f.setCommandResponse(Response.json({ error: "StoreConflictError", message: "Employee already has an unresolved claim" }, { status: 409 }));
   const claim = f.tools.get("startup_claim");
@@ -1057,12 +970,13 @@ test("duplicate rejected native claims abort the turn and stop automatic continu
 });
 
 const claudeManagerFile = (f: ReturnType<typeof fixture>): string => join(f.environment.STARTUP_ROOT!, "projects", "repo", "native-root.jsonl");
+const claudeContext = (f: ReturnType<typeof fixture>): NativeContext => ({ ...f.ctx, sessionManager: { getSessionId: () => "native-root", getSessionFile: () => claudeManagerFile(f) } });
 function claudeEntry(f: ReturnType<typeof fixture>) {
-  return { harness: "claude", integration: () => "/fixture/claude/hooks/herdr-agent-state.sh",
+  return { harness: "claude",
     root: async () => ({ nativeSession: "native-root", file: claudeManagerFile(f), lastAssistant: undefined }) } as const;
 }
 
-test("runtime config parses saved OMP bytes unchanged, accepts Claude and rejects a mixed harness", () => {
+test("runtime config has one saved shape for every terminal and harness and refuses an older shape", () => {
   const f = fixture();
   const { config } = runtimeFixture(f);
   const saved: string = JSON.stringify(config);
@@ -1070,23 +984,16 @@ test("runtime config parses saved OMP bytes unchanged, accepts Claude and reject
   expect("harness" in parseRuntimeHostConfig(JSON.parse(saved))).toBe(false);
   const claude: string = JSON.stringify({ ...config, harness: "claude" });
   expect(JSON.stringify(parseRuntimeHostConfig(JSON.parse(claude)))).toBe(claude);
+  expect(parseRuntimeHostConfig({ ...config, terminal: "other", managerPaneId: "42" })).toMatchObject({ terminal: "other", managerPaneId: "42" });
   for (const harness of ["omp", "codex", null]) expect(() => parseRuntimeHostConfig({ ...config, harness })).toThrow(z.ZodError);
   expect(parseRuntimeHostConfig({ ...config, profile: "work" }).profile).toBe("work");
   for (const profile of ["../escape", "Upper", "work."]) expect(() => parseRuntimeHostConfig({ ...config, profile })).toThrow(z.ZodError);
-});
-
-test("Tern runtime config is separate from legacy Herdr and retains its daemon and manager identity", () => {
-  const f = fixture();
-  const { config } = runtimeFixture(f);
-  if ("backend" in config) throw new Error("Expected legacy Herdr fixture");
-  const { herdrSession, workspaceId, herdrBinary, herdrIntegration, ...common } = config;
-  void herdrSession; void workspaceId; void herdrBinary; void herdrIntegration;
-  const tern = { ...common, backend: "tern", ternSession: "12", ternWindow: "", ternBinary: "/bin/tern", ternSocket: "/tmp/tern.sock", managerPid: 123, managerInstance: managerProcessInstance };
-  expect(parseRuntimeHostConfig(tern)).toMatchObject(tern);
-  expect(parseRuntimeHostConfig({ ...tern, harness: "claude" })).toMatchObject({ ...tern, harness: "claude" });
-  expect(() => parseRuntimeHostConfig({ ...tern, herdrIntegration: "/unused" })).toThrow(z.ZodError);
-  expect(() => parseRuntimeHostConfig({ ...tern, ternSocket: "relative" })).toThrow(z.ZodError);
-  expect(() => parseRuntimeHostConfig({ ...tern, managerPid: 0 })).toThrow(z.ZodError);
+  for (const invalid of [{ terminal: "" }, { managerPid: 0 }, { managerInstance: "not-a-uuid" }, { backend: "other" }]) expect(() => parseRuntimeHostConfig({ ...config, ...invalid })).toThrow(z.ZodError);
+  const { terminal: _terminal, managerPid: _pid, managerInstance: _instance, ...older } = config;
+  for (const value of [older, { ...older, harness: "claude" }, { ...older, managerPid: 7, retired: "value" }]) {
+    expect(() => parseRuntimeHostConfig(value)).toThrow(RuntimeLaunchError);
+    expect(() => parseRuntimeHostConfig(value)).toThrow("This Startup root was saved by an older runtime. Boot a new Startup root.");
+  }
 });
 
 test("an invalid OMP runtime config reports only the OMP schema issues", () => {
@@ -1102,10 +1009,10 @@ test("Claude manager first boot stores runtime state under its root without writ
   const f = fixture();
   const launched: RuntimeHostConfig[] = [];
   installStartupV7(f.host, { ...claudeEntry(f), ...entryRoots(f), nativeLimit: () => 6, environment: f.environment, launch: async (config) => { launched.push(config); return { ...config, socketPath: f.socketPath }; } });
-  await f.emit("input", { text: "/startup new claudeco", source: "interactive", images: [] }, f.ctx);
+  await f.emit("input", { text: "/startup new claudeco", source: "interactive", images: [] }, claudeContext(f));
   expect(f.messages.some((message) => message.includes("boot blocked"))).toBe(false);
   expect(launched).toHaveLength(1);
-  expect(launched[0]).toMatchObject({ harness: "claude", managerSession: "native-root", managerFile: claudeManagerFile(f), herdrIntegration: "/fixture/claude/hooks/herdr-agent-state.sh" });
+  expect(launched[0]).toMatchObject({ harness: "claude", managerSession: "native-root", managerFile: claudeManagerFile(f), terminal: "fake", managerPaneId: "p1", managerPid: process.pid });
   expect(parseRuntimeHostConfig(launched[0])).toEqual(launched[0]!);
   expect(existsSync(claudeManagerFile(f))).toBe(false);
   expect(f.admissions[0]).toMatchObject({ credential: launched[0]?.managerCredential, nativeSession: "native-root" });
@@ -1131,7 +1038,7 @@ test.each(["claude", "omp"] as const)("manager resume requires the saved harness
   writeFileSync(join(config.stateDirectory, "runtime-config.json"), JSON.stringify(config), { mode: 0o600 });
   const launched: RuntimeHostConfig[] = [];
   installStartupV7(f.host, { ...(bridge === "claude" ? claudeEntry(f) : omp), ...entryRoots(f, config.startupRoot), nativeLimit: () => 6, environment: f.environment, launch: async (saved) => { launched.push(saved); return saved; } });
-  await f.emit("session_start", {}, f.ctx);
+  await f.emit("session_start", {}, bridge === "claude" ? claudeContext(f) : f.ctx);
   if (bridge === "claude") {
     expect(launched).toEqual([config]);
     expect(f.admissions[0]).toMatchObject({ nativeSession: "native-root" });
@@ -1143,35 +1050,36 @@ test.each(["claude", "omp"] as const)("manager resume requires the saved harness
 
 test("a launched employee admits through the supplied native root seam", async () => {
   const f = fixture(); f.useEnvironment();
-  installLaunchedEmployeeWith(f.host, f.manifest("dev"), async () => ({ nativeSession: f.file, file: f.file, lastAssistant: undefined }));
+  installLaunchedEmployeeWith(f.host, f.manifest("dev"), async () => ({ nativeSession: f.file, file: f.file, lastAssistant: undefined }), f.detect);
   await f.emit("session_start", {}, f.ctx);
   expect(f.admissions).toHaveLength(1);
-  expect(f.admissions[0]).toMatchObject({ nativeSession: f.file, paneId: "w1:p1" });
+  expect(f.admissions[0]).toMatchObject({ nativeSession: f.file, paneId: "p1" });
 });
 
 test("Claude runtime launches the PA with the claude kind and admits it by its assigned session", async () => {
   const f = fixture(); f.useEnvironment();
-  const { config, stateFile } = harnessRuntimeFixture(f, "claude");
-  const runtime = await startRuntimeHost(config);
+  const { config, terminal } = harnessRuntimeFixture(f, "claude");
+  const runtime = await startRuntimeHost(config, terminal.runtime);
   const clients: Awaited<ReturnType<typeof connectEmployee>>[] = [];
   try {
-    const manager = await connectEmployee({ socketPath: config.socketPath, credential: config.managerCredential, nativeSession: "native-root", paneId: "w1:p1", source: loadProfile({ skillsRoot: f.skillsRoot, role: "manager", employeeId: "manager", generation: 1 }).source });
+    const manager = await connectEmployee({ socketPath: config.socketPath, credential: config.managerCredential, nativeSession: "native-root", paneId: "p1", pid: process.pid, agentSessionId: "native-root", source: managerSource(f) });
     try { await manager.request({ kind: "ensure_pa" }); } finally { manager.close(); }
     const database = new Database(join(config.stateDirectory, "staff.sqlite"), { readonly: true });
     const saved = z.object({ payload: z.string() }).parse(database.query("SELECT payload FROM records WHERE kind='runtimeBinding' AND json_extract(payload,'$.employeeId') != 'manager'").get());
     database.close();
-    const pa = z.object({ employeeId: z.string(), launchId: z.string(), nativeSession: z.string() }).parse(JSON.parse(saved.payload));
+    const pa = z.object({ employeeId: z.string(), launchId: z.string(), nativeSession: z.string(), paneId: z.string() }).parse(JSON.parse(saved.payload));
     expect(pa.nativeSession).toBe(pa.launchId);
     const launches = join(config.stateDirectory, "launches");
     const shared = join(config.startupRoot, "startup", "claude");
     const name = `s-${pa.launchId.replaceAll("-", "").slice(0, 28)}`;
-    const state = z.object({ started: z.array(z.array(z.string())) }).parse(JSON.parse(readFileSync(stateFile, "utf8")));
-    expect(state.started).toEqual([["agent", "start", name, "--kind", "claude", "--pane", "w1:p2", "--", "--session-id", pa.launchId, "--append-system-prompt-file", join(launches, `${pa.launchId}.prompt.md`), "--settings", join(shared, "settings.json"), "--mcp-config", join(shared, "mcp.json"), "-n", name]]);
+    const spawned = terminal.calls.flatMap((call) => call.verb === "spawn" ? [call.input] : []);
+    expect(spawned).toEqual([expect.objectContaining({ key: pa.launchId, cwd: config.boundRoot, argv: ["claude", "--session-id", pa.launchId, "--append-system-prompt-file", join(launches, `${pa.launchId}.prompt.md`), "--settings", join(shared, "settings.json"), "--mcp-config", join(shared, "mcp.json"), "-n", name] })]);
     expect(existsSync(join(launches, `${pa.launchId}.ts`))).toBe(false);
     const manifest = z.object({ credential: z.string(), source: sourceSchema }).parse(JSON.parse(readFileSync(join(launches, `${pa.launchId}.json`), "utf8")));
-    clients.push(await connectEmployee({ socketPath: config.socketPath, credential: manifest.credential, source: manifest.source, nativeSession: pa.launchId, paneId: "w1:p2" }));
-    clients.push(await connectEmployee({ socketPath: config.socketPath, credential: config.managerCredential, nativeSession: "native-root", paneId: "w1:p1", source: loadProfile({ skillsRoot: f.skillsRoot, role: "manager", employeeId: "manager", generation: 1 }).source }));
-    expect((await clients[1]!.poll()).projection).toContain("Complete canonical manager persona");
+    terminal.setPid(pa.paneId, process.pid);
+    clients.push(await connectEmployee({ socketPath: config.socketPath, credential: manifest.credential, source: manifest.source, nativeSession: pa.launchId, paneId: pa.paneId, pid: process.pid, agentSessionId: pa.launchId }));
+    clients.push(await connectEmployee({ socketPath: config.socketPath, credential: config.managerCredential, nativeSession: "native-root", paneId: "p1", pid: process.pid, agentSessionId: "native-root", source: managerSource(f) }));
+    expect((await clients[1]!.poll(idleRoot("p1", "native-root"))).projection).toContain("Complete canonical manager persona");
   } finally { for (const client of clients) client.close(); await runtime.close(); }
 });
 
@@ -1199,7 +1107,7 @@ test("manager admission resolves omitted tooling home and canonical root spellin
 
 test("explicit employee retry rebinds only the same native identity after channel loss", async () => {
   const f = fixture();
-  installLaunchedEmployee(f.host, f.manifest("dev"));
+  installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
   await f.emit("session_start", {}, f.ctx);
   expect(f.admissions).toHaveLength(1);
   f.disconnect(); await Bun.sleep(20);
@@ -1216,7 +1124,7 @@ test("explicit employee retry rebinds only the same native identity after channe
 test("uncertain receive persists its ID and explicit reconciliation never resends it", async () => {
   const f = fixture();
   const manifest = f.manifest("dev");
-  installLaunchedEmployee(f.host, manifest);
+  installLaunchedEmployeeWith(f.host, manifest, nativeRoot, f.detect);
   await f.emit("session_start", {}, f.ctx);
   f.setCommandResponse(new Response("lost response after commit"));
   await f.emit("input", { id: "stable-event", text: "work", source: "interactive", images: [] }, f.ctx);
@@ -1233,7 +1141,7 @@ test("uncertain receive persists its ID and explicit reconciliation never resend
 });
 test("pre-dispatch input failure stays durable and does not replay after rebind", async () => {
   const f = fixture();
-  installLaunchedEmployee(f.host, f.manifest("dev"));
+  installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
   await f.emit("session_start", {}, f.ctx);
   f.disconnect(); await Bun.sleep(20);
   await f.emit("input", { id: "unsent-event", text: "work", source: "interactive", images: [] }, f.ctx);
@@ -1251,7 +1159,7 @@ test("admission rejects a foreign native transcript tree", async () => {
   const foreign = join(f.root, "foreign.jsonl");
   writeFileSync(foreign, JSON.stringify({ type: "session", id: "native-root" }) + "\n");
   const altered: NativeContext = { ...f.ctx, sessionManager: { getSessionId: () => "native-root", getSessionFile: () => foreign } };
-  installLaunchedEmployeeWith(f.host, manifest, async () => ({ nativeSession: foreign, file: foreign, lastAssistant: undefined }));
+  installLaunchedEmployeeWith(f.host, manifest, async () => ({ nativeSession: foreign, file: foreign, lastAssistant: undefined }), f.detect);
   await f.emit("session_start", {}, altered);
   expect(f.admissions).toHaveLength(0);
   expect(f.messages.join("\n")).toContain("Native transcript");
@@ -1294,33 +1202,21 @@ async function lifecycleOwnerFixture() {
   let now = 1000;
   const store = openStore({ path: join(startupRoot, "staff.sqlite"), scope: { skillsHome: f.skillsHome, startupRoot, boundRoot: f.cwd, host: hostname(), name: "lifecycle", managerSession: "native-root" }, owner: { id: "lifecycle-owner", managerGeneration: 1, leaseMs: 60000 }, now: () => now });
   cleanup.push(() => store.close());
-  const config: RuntimeHostConfig = { name: "lifecycle", skillsHome: f.skillsHome, startupRoot, stateDirectory: startupRoot, boundRoot: f.cwd, skillsRoot: f.skillsRoot, socketPath: join(startupRoot, "r.sock"), profile: "default", managerSession: "native-root", managerFile: f.file, managerPaneId: "w1:p1", managerCredential: "owner-manager", herdrSession: "fixture", workspaceId: "w1", herdrBinary: "unused", herdrIntegration: f.environment.STARTUP_HERDR_OMP_EXTENSION!, ownerGeneration: 1, policy: { tickMs: 1000, paCadenceMs: 60000, progressDeadlineMs: 300000, connectionDeadlineMs: 30000, executionLimit: 8 } };
-  const observations: HerdrObservation[] = [{ harness: "omp", name: "manager", workspaceId: "w1", tabId: "w1:t1", paneId: "w1:p1", terminalId: "manager-term", nativeSession: f.file, state: "idle", stateSequence: 1, interactiveReady: true }];
+  const config: RuntimeHostConfig = { name: "lifecycle", skillsHome: f.skillsHome, startupRoot, stateDirectory: startupRoot, boundRoot: f.cwd, skillsRoot: f.skillsRoot, socketPath: join(startupRoot, "r.sock"), profile: "default", managerSession: "native-root", managerFile: f.file, managerPaneId: "p1", managerCredential: "owner-manager", terminal: "fake", managerPid: process.pid, managerInstance: managerProcessInstance, ownerGeneration: 1, policy: { tickMs: 1000, paCadenceMs: 60000, progressDeadlineMs: 300000, connectionDeadlineMs: 30000, executionLimit: 8 } };
   let commandAccepted: (() => void) | null = null;
   let lastConnection: string | null = null;
   let commandBarrier: Readonly<{ entered: () => void; wait: Promise<void> }> | null = null;
   let commandResultBarrier: Readonly<{ entered: () => void; wait: Promise<void> }> | null = null;
-  let observationBarrier: Readonly<{ entered: () => void; wait: Promise<void> }> | null = null;
-  let layouts = 0;
-  let launches = 0;
-  const herdr: HerdrRuntime = {
-    check: async () => {}, renameCrew: async () => {},
-    createCrew: async () => { layouts++; return { tabId: `w1:t${layouts + 1}`, rootPaneId: `w1:p${layouts + 1}` }; },
-    split: async () => `w1:p${++layouts + 1}`,
-    launch: async (input) => {
-      launches++;
-      const nativeSession = join(f.agentDirectory, "sessions", `${input.name}.jsonl`);
-      writeFileSync(nativeSession, JSON.stringify({ type: "session", id: input.name }) + "\n");
-      const observation: HerdrObservation = { harness: "omp", name: input.name, workspaceId: "w1", tabId: "w1:t2", paneId: input.paneId, terminalId: input.name, nativeSession, state: "idle", stateSequence: 1, interactiveReady: true };
-      observations.push(observation);
-      return observation;
-    },
-    observe: async () => { if (observationBarrier !== null) { observationBarrier.entered(); await observationBarrier.wait; } return observations; },
-  };
-  const coordinator = openCoordinator({ store, config, herdr, now: () => now });
+  let verificationBarrier: Readonly<{ entered: () => void; wait: Promise<void> }> | null = null;
+  const fake = managerTerminal();
+  const terminal: TerminalRuntime = { ...fake.runtime, ownsProcess: async (input) => {
+    if (verificationBarrier !== null) { verificationBarrier.entered(); await verificationBarrier.wait; }
+    return fake.runtime.ownsProcess(input);
+  } };
+  const coordinator = openCoordinator({ store, config, terminal, now: () => now });
   await coordinator.start();
-  const managerSource = store.runtimeBindings().find((bound) => bound.employeeId === "manager")!.source;
-  const manager = await coordinator.admit({ credential: config.managerCredential, nativeSession: f.file, paneId: config.managerPaneId, source: managerSource });
+  const source = store.runtimeBindings().find((bound) => bound.employeeId === "manager")!.source;
+  const manager = await coordinator.admit({ credential: config.managerCredential, nativeSession: f.file, agentSessionId: "native-root", paneId: config.managerPaneId, pid: process.pid, source });
   await coordinator.command(manager.connection, { kind: "ensure_pa" });
   const server = serveCoordinator({ coordinator: { ...coordinator, command: async (connection, command) => {
     lastConnection = connection;
@@ -1332,14 +1228,17 @@ async function lifecycleOwnerFixture() {
     return result;
   } }, socketPath: config.socketPath });
   cleanup.push(() => server.stop(true));
-  const pa = store.runtimeBindings().find((bound) => bound.employeeId !== "manager");
-  const observedPa = observations.find((entry) => entry.paneId === pa?.paneId);
-  if (pa === undefined || pa.paneId === null || !observedPa?.nativeSession) throw new Error("Missing PA launch");
-  const manifest = join(startupRoot, "launches", `${pa.launchId}.json`);
+  const launched = store.runtimeBindings().find((bound) => bound.employeeId !== "manager");
+  if (launched === undefined || launched.paneId === null) throw new Error("Missing PA launch");
+  const sessionId = `s-${launched.launchId.replaceAll("-", "").slice(0, 28)}`;
+  const nativeSession = join(f.agentDirectory, "sessions", `${sessionId}.jsonl`);
+  writeFileSync(nativeSession, JSON.stringify({ type: "session", id: sessionId }) + "\n");
+  fake.setPid(launched.paneId, process.pid);
+  const manifest = join(startupRoot, "launches", `${launched.launchId}.json`);
   const saved = z.object({ credential: z.string(), source: sourceSchema }).parse(JSON.parse(readFileSync(manifest, "utf8")));
-  const client = await connectEmployee({ socketPath: config.socketPath, credential: saved.credential, source: saved.source, nativeSession: observedPa.nativeSession, paneId: pa.paneId, agentSessionId: `s-${pa.launchId.replaceAll("-", "").slice(0, 28)}` });
+  const client = await connectEmployee({ socketPath: config.socketPath, credential: saved.credential, source: saved.source, nativeSession, paneId: launched.paneId, pid: process.pid, agentSessionId: sessionId });
   cleanup.push(() => { client.close(); });
-  return { f, store, coordinator, config, client, manifest, connection: () => lastConnection, onCommandAccepted: (callback: () => void) => { commandAccepted = callback; }, pa: store.employeeRuntime(pa.employeeId, pa.generation)!, delayCommand: (entered: () => void, wait: Promise<void>) => { commandBarrier = { entered, wait }; }, delayResult: (entered: () => void, wait: Promise<void>) => { commandResultBarrier = { entered, wait }; }, advance: (value: number) => { now = value; }, counts: () => ({ layouts, launches }), delayObservation: (entered: () => void, wait: Promise<void>) => { observationBarrier = { entered, wait }; } };
+  return { f, store, coordinator, config, client, manifest, connection: () => lastConnection, onCommandAccepted: (callback: () => void) => { commandAccepted = callback; }, pa: store.employeeRuntime(launched.employeeId, launched.generation)!, delayCommand: (entered: () => void, wait: Promise<void>) => { commandBarrier = { entered, wait }; }, delayResult: (entered: () => void, wait: Promise<void>) => { commandResultBarrier = { entered, wait }; }, advance: (value: number) => { now = value; }, counts: () => ({ launches: fake.calls.filter((call) => call.verb === "spawn").length }), delayVerification: (entered: () => void, wait: Promise<void>) => { verificationBarrier = { entered, wait }; } };
 }
 
 for (const lifecycle of ["session_start", "session_shutdown"] as const) test(`production manager ${lifecycle} fences awaiting and queued owner mutations`, async () => {
@@ -1350,7 +1249,7 @@ for (const lifecycle of ["session_start", "session_shutdown"] as const) test(`pr
   await f.tools.get("startup_intake")!.execute("intake", { eventId: "pending-native", input: "work", amendItemIds: [] }, undefined, undefined, f.ctx);
   const barrier = Promise.withResolvers<void>();
   const entered = Promise.withResolvers<void>();
-  o.delayObservation(entered.resolve, barrier.promise);
+  o.delayVerification(entered.resolve, barrier.promise);
   const pending = f.tools.get("startup_delegate")!.execute("delegate", { eventId: "pending-native", developers: 1 }, undefined, undefined, f.ctx).then(() => "committed", () => "rejected");
   await entered.promise;
   const accepted = Promise.withResolvers<void>();
@@ -1360,7 +1259,7 @@ for (const lifecycle of ["session_start", "session_shutdown"] as const) test(`pr
   const before = o.counts();
   const changed: NativeContext = { ...f.ctx, sessionManager: { ...f.ctx.sessionManager, getSessionId: () => "changed-native" } };
   await f.emit(lifecycle, {}, lifecycle === "session_start" ? changed : f.ctx);
-  await expect(o.coordinator.poll(o.connection()!)).rejects.toThrow("connection");
+  await expect(o.coordinator.poll(o.connection()!, undefined, undefined, { ...idleRoot("p1", "native-root"), sequence: 1 })).rejects.toThrow("connection");
   barrier.resolve();
   expect(await pending).toBe("rejected");
   expect(await queued).toBe("rejected");
@@ -1383,7 +1282,7 @@ for (const lifecycle of ["session_start", "session_shutdown"] as const) test(`pr
   await entered.promise;
   const changed: NativeContext = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: () => "changed" } };
   await f.emit(lifecycle, {}, lifecycle === "session_start" ? changed : ctx);
-  await expect(o.coordinator.poll(o.connection()!)).rejects.toThrow("connection");
+  await expect(o.coordinator.poll(o.connection()!, undefined, undefined, { ...idleRoot(o.pa.paneId!, ctx.sessionManager.getSessionId()), sequence: 1 })).rejects.toThrow("connection");
   barrier.resolve();
   expect(await pending).toBe("rejected");
   await Bun.sleep(0);
@@ -1409,7 +1308,7 @@ test("production shutdown after delegation commit retains one durable result for
   const before = o.store.snapshot();
   const effects = o.counts();
   const manager = o.store.employeeRuntime("manager", 1)!;
-  const client = await connectEmployee({ socketPath: o.config.socketPath, credential: o.config.managerCredential, source: manager.source, nativeSession: f.file, paneId: "w1:p1", agentSessionId: "native-root" });
+  const client = await connectEmployee({ socketPath: o.config.socketPath, credential: o.config.managerCredential, source: manager.source, nativeSession: f.file, paneId: "p1", pid: process.pid, agentSessionId: "native-root" });
   try {
     const recovered = z.object({ manager: z.object({ crews: z.array(z.object({ id: z.string(), eventId: z.string() })) }), intakes: z.array(z.object({ eventId: z.string(), teamId: z.string().nullable() })) }).parse(await client.request({ kind: "staff" }));
     expect(recovered.manager.crews).toEqual([expect.objectContaining({ id: before.teams[0]!.id, eventId: "committed-native" })]);
@@ -1430,7 +1329,7 @@ for (const role of ["manager", "employee"] as const) for (const loss of ["close"
   });
   cleanup.push(() => socketSpy.mockRestore());
   if (role === "employee") {
-    installLaunchedEmployee(f.host, f.manifest("dev"));
+    installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
     await f.emit("session_start", {}, f.ctx);
   } else {
     installStartupV7(f.host, { ...omp, ...entryRoots(f), nativeLimit: () => 6, environment: f.environment, launch: async (config) => ({ ...config, socketPath: f.socketPath }) });
@@ -1461,9 +1360,9 @@ async function installOwnerEmployee(o: Awaited<ReturnType<typeof lifecycleOwnerF
   const original = f.host.pi.AgentRegistry.global().get("Main")!;
   const ref: NativeRef = { ...original, session: { ...original.session!, sessionManager: ctx.sessionManager } };
   const host: HostAPI = { ...f.host, pi: { ...f.host.pi, AgentRegistry: { global: () => ({ get: () => ref, list: () => [ref], onChange: () => () => {} }) } } };
-  f.environment.HERDR_PANE_ID = o.pa.paneId!;
+  f.setPane({ terminal: "fake", paneId: o.pa.paneId! });
   f.useEnvironment();
-  installLaunchedEmployee(host, o.manifest);
+  installLaunchedEmployeeWith(host, o.manifest, nativeRoot, f.detect);
   await f.emit("session_start", {}, ctx);
   return ctx;
 }
@@ -1505,7 +1404,7 @@ for (const role of ["manager", "employee"] as const) test(`${role} accepts a can
   const sharedRoot = f.agentDirectory;
   chmodSync(sharedRoot, 0o755);
   if (role === "employee") {
-    installLaunchedEmployee(f.host, f.manifest("dev"));
+    installLaunchedEmployeeWith(f.host, f.manifest("dev"), nativeRoot, f.detect);
     await f.emit("session_start", {}, f.ctx);
   } else {
     installStartupV7(f.host, { ...omp, ...entryRoots(f), nativeLimit: () => 6, environment: f.environment, launch: async (config) => ({ ...config, socketPath: f.socketPath }) });
@@ -1525,4 +1424,93 @@ test("shared OMP containment does not weaken private Startup root permissions or
   const startupRoot = f.environment.STARTUP_ROOT!;
   chmodSync(startupRoot, 0o755);
   expect(() => assertNativeTranscript({ harness: "claude", root: startupRoot, sessionId: "native-root", file: join(startupRoot, "projects", "repo", "native-root.jsonl") })).toThrow("owner-only");
+});
+
+function rebindFixture() {
+  const f = fixture();
+  const home = join(f.root, "rebind-home");
+  const boundRoot = join(f.root, "rebind-repo");
+  const startupRoot = join(home, "startup", "test");
+  mkdirSync(startupRoot, { recursive: true, mode: 0o700 });
+  mkdirSync(boundRoot);
+  const managerFile = join(f.root, "manager.jsonl");
+  writeFileSync(managerFile, JSON.stringify({ type: "session", id: "manager-session" }) + "\n");
+  const workers = useFakeWorkers(f, { self: "p1", panes: { p1: { pid: process.pid } } });
+  f.useEnvironment();
+  const oldInstance = randomUUID();
+  const config = parseRuntimeHostConfig({ name: "test", stateDirectory: startupRoot, startupRoot, skillsHome: home, boundRoot, skillsRoot: join(import.meta.dir, "../../.."), socketPath: join(startupRoot, "r.sock"), profile: "default", managerSession: "manager-session", managerFile, managerPaneId: "p1", managerPid: 2147483647, managerInstance: oldInstance, managerCredential: "saved-secret", terminal: "fake", ownerGeneration: 1, policy: { tickMs: 60000, paCadenceMs: 60000, progressDeadlineMs: 120000, connectionDeadlineMs: 60000, executionLimit: 8 } });
+  const scope = { skillsHome: home, startupRoot, host: hostname(), name: "test", boundRoot, managerSession: "manager-session" };
+  const configPath = join(startupRoot, "runtime-config.json");
+  const intentPath = join(startupRoot, "runtime-launch.json");
+  const journalPath = join(startupRoot, "runtime-rebind.json");
+  writeFileSync(configPath, JSON.stringify(config), { mode: 0o600 });
+  writeFileSync(intentPath, JSON.stringify({ state: "spawned", startedAt: 1, pid: 2147483647 }), { mode: 0o600 });
+  const proposed = parseRuntimeHostConfig({ ...config, managerPid: process.pid, managerInstance: managerProcessInstance, managerCredential: "new-secret" });
+  const terminal: TerminalRuntime = createTerminalRuntime({ terminal: "fake", selfPaneId: "p1", run: workers.run });
+  cleanup.push(async () => {
+    const intent: unknown = existsSync(intentPath) ? JSON.parse(readFileSync(intentPath, "utf8")) : null;
+    if (typeof intent !== "object" || intent === null || !("pid" in intent) || typeof intent.pid !== "number" || intent.pid === 2147483647 || intent.pid === process.pid) return;
+    try { process.kill(intent.pid, "SIGTERM"); } catch { return; }
+    for (let attempt = 0; attempt < 100; attempt += 1) {
+      try { process.kill(intent.pid, 0); } catch { return; }
+      await Bun.sleep(20);
+    }
+  });
+  return { scope, config, proposed, terminal, configPath, intentPath, journalPath, oldInstance };
+}
+function seedOwner(f: ReturnType<typeof rebindFixture>, now: number) {
+  return openStore({ path: join(f.scope.startupRoot, "staff.sqlite"), scope: f.scope, owner: { id: "old-owner", managerGeneration: 1, leaseMs: 60000 }, now: () => now });
+}
+
+test("explicit manager recovery claims an expired owner with CAS and preserves the original credential", async () => {
+  const f = rebindFixture();
+  seedOwner(f, Date.now() - 120000).close();
+  const before = readOwnerControl(f.scope);
+  await expect(launchRuntimeHost(f.proposed, { allowManagerRebind: false, terminal: f.terminal })).rejects.toThrow("explicit rebind authorization");
+  expect(readFileSync(f.configPath, "utf8")).toContain("saved-secret");
+  const result = await launchRuntimeHost(f.proposed, { allowManagerRebind: true, terminal: f.terminal });
+  expect(result).toMatchObject({ managerPid: process.pid, managerCredential: "saved-secret" });
+  expect(existsSync(f.journalPath)).toBe(false);
+  expect(readOwnerControl(f.scope).ownerEpoch).toBe(before.ownerEpoch + 1);
+});
+
+test("manager recovery refuses a new process that the saved manager pane does not hold", async () => {
+  const f = rebindFixture();
+  seedOwner(f, Date.now() - 120000).close();
+  const before = readOwnerControl(f.scope);
+  const foreign = createFakeTerminal({ selfPaneId: "p1" });
+  await expect(launchRuntimeHost(f.proposed, { allowManagerRebind: true, terminal: foreign.runtime })).rejects.toThrow("not verified in the saved manager pane");
+  expect(JSON.parse(readFileSync(f.configPath, "utf8"))).toMatchObject({ managerPid: 2147483647, managerCredential: "saved-secret" });
+  expect(readOwnerControl(f.scope).ownerEpoch).toBe(before.ownerEpoch);
+});
+
+test("manager recovery refuses an active lease and preserves the old configuration", async () => {
+  const f = rebindFixture();
+  const old = seedOwner(f, Date.now());
+  try {
+    await expect(launchRuntimeHost(f.proposed, { allowManagerRebind: true, terminal: f.terminal })).rejects.toThrow("lease");
+    expect(JSON.parse(readFileSync(f.configPath, "utf8"))).toMatchObject({ managerPid: 2147483647, managerCredential: "saved-secret" });
+    expect(existsSync(f.journalPath)).toBe(false);
+  } finally { old.close(); }
+});
+
+test("an interrupted manager rebind journal blocks a second launch without rewriting evidence", async () => {
+  const f = rebindFixture();
+  const journal = { state: "prepared", oldPid: 2147483647, newPid: process.pid, oldInstance: f.oldInstance, newInstance: managerProcessInstance, ownerEpoch: 1, revision: 0 };
+  writeFileSync(f.journalPath, JSON.stringify(journal), { mode: 0o600 });
+  const original = readFileSync(f.configPath, "utf8");
+  await expect(launchRuntimeHost(f.proposed, { allowManagerRebind: true, terminal: f.terminal })).rejects.toThrow("Interrupted manager rebind");
+  expect(readFileSync(f.configPath, "utf8")).toBe(original);
+  expect(JSON.parse(readFileSync(f.journalPath, "utf8"))).toEqual(journal);
+});
+
+test("runtime host rejects a stale rebind journal rather than bypassing owner CAS", async () => {
+  const f = rebindFixture();
+  seedOwner(f, Date.now() - 120000).close();
+  const saved = readOwnerControl(f.scope);
+  const journal = { state: "prepared", oldPid: 2147483647, newPid: process.pid, oldInstance: f.oldInstance, newInstance: managerProcessInstance, ownerEpoch: saved.ownerEpoch, revision: saved.revision + 1 };
+  writeFileSync(f.journalPath, JSON.stringify(journal), { mode: 0o600 });
+  await expect(startRuntimeHost(f.proposed, f.terminal)).rejects.toThrow();
+  expect(readOwnerControl(f.scope).ownerEpoch).toBe(saved.ownerEpoch);
+  expect(JSON.parse(readFileSync(f.journalPath, "utf8"))).toEqual(journal);
 });

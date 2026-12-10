@@ -7,17 +7,15 @@ import { assertSharedOmpTranscript, assertStartupPath, ompDirectories, ompProfil
 import { captureSchema, cueSchema, encode, idSchema, jsonSchema, resultSchema, roleSchema, sourceSchema, type Json } from "./contracts";
 import { connectEmployee, EmployeeCommandError, EmployeeSettlementError, installEmployeeBridge, installEmployeeToolGuard, reportLaunchFailure, type EmployeeClient } from "./employee-client";
 import { itemActionSchema } from "./items";
-import { herdrContext } from "./herdr-runtime";
-import { createTernCommandRunner, ternContext } from "./tern-runtime";
 import { createOmpSettingsSampler, type NativeContext, type NativeResult } from "./omp-adapter";
 import { loadProfile, profileText, verifyProfile, type Profile } from "./profiles";
+import { detectTerminal, type PaneRef } from "./terminal-runtime";
 import { readPrivateJson } from "./v7-launch";
 
 const manifestSchema = z.strictObject({
   socketPath: z.string().startsWith("/"), credential: z.string().min(1), source: sourceSchema,
   employeeId: idSchema, generation: z.number().int().nonnegative().safe(), skillsHome: z.string().startsWith("/"), startupRoot: z.string().startsWith("/"),
   profile: ompProfileSchema, harness: z.enum(["omp", "claude"]), skillsRoot: z.string().startsWith("/"),
-  backend: z.literal("tern").optional(),
 });
 export type LaunchManifest = z.infer<typeof manifestSchema>;
 export type Environment = Readonly<Record<string, string | undefined>>;
@@ -50,29 +48,10 @@ export async function nativeRoot(host: HostAPI, ctx: NativeContext): Promise<Nat
   });
   return { nativeSession: file, file, lastAssistant: lastAssistant === undefined ? undefined : assistant.parse(lastAssistant).message };
 }
-export async function paneEnvironment(environment: Environment, backend: "herdr" | "tern" = environment.TERN_PANE !== undefined ? "tern" : "herdr"): Promise<
-  | Readonly<{ backend: "herdr"; paneId: string; workspaceId: string; session: string; profile: string }>
-  | Readonly<{ backend: "tern"; paneId: string; window: string; session: string; socketPath: string; binary: string; profile: string }>
-> {
+export type DetectPane = () => Promise<PaneRef>;
+export async function paneEnvironment(environment: Environment, detect: DetectPane): Promise<Readonly<{ terminal: string; paneId: string; profile: string }>> {
   const profile = ompProfileFromEnvironment(environment);
-  if (backend === "tern") {
-    const paneId = environment.TERN_PANE?.trim();
-    const paneSocket = environment.TERN_PANE_SOCKET?.trim();
-    const configuredSocket = environment.TERN_DAEMON_SOCKET?.trim();
-    if (paneSocket && configuredSocket && paneSocket !== configuredSocket) throw new StartupBootError("Tern pane socket differs from configured daemon socket");
-    const socketPath = paneSocket || configuredSocket;
-    if (!paneId || !socketPath || !socketPath.startsWith("/")) throw new StartupBootError("Tern requires TERN_PANE and an explicit absolute daemon socket");
-    const binary = environment.TERN_BIN_PATH?.trim() || environment.TERN_EXE?.trim() || "tern";
-    const window = environment.TERN_WINDOW_KEY ?? "";
-    const location = await ternContext({ binary, window, blockId: paneId, run: createTernCommandRunner({ socket: socketPath, timeoutMs: 35000 }) });
-    return { backend: "tern", paneId: location.blockId, window: location.window, session: location.sessionId, socketPath, binary, profile };
-  }
-  const session = environment.STARTUP_HERDR_SESSION?.trim() || environment.HERDR_SESSION?.trim() || null;
-  const paneId = environment.HERDR_PANE_ID?.trim();
-  const workspaceId = environment.HERDR_WORKSPACE_ID?.trim();
-  const location = paneId && workspaceId && session ? { paneId, workspaceId, session } :
-    await herdrContext({ binary: environment.HERDR_BIN_PATH?.trim() || "herdr", session });
-  return { backend: "herdr", ...location, profile };
+  return { ...(await detect()), profile };
 }
 function verifyManifest(manifest: LaunchManifest): Profile {
   const role = roleSchema.parse(basename(dirname(manifest.source.rolePath)).replace(/^jp-startup-role-/, ""));
@@ -96,9 +75,7 @@ export function assertNativeTranscript(input: Readonly<{ harness: "omp" | "claud
   if (input.harness === "omp") assertSharedOmpTranscript(input.root, input.file);
   else assertStartupPath(input.root, input.file, "file");
 }
-export async function attach(host: HostAPI, ctx: NativeContext, manifest: LaunchManifest, environment: Environment, nativeRootOf: NativeRootFn): Promise<Admission> {
-  if (manifest.backend === "tern" && manifest.harness !== "omp")
-    throw new StartupBootError("Tern lifecycle attestation requires an OMP native root");
+export async function attach(host: HostAPI, ctx: NativeContext, manifest: LaunchManifest, environment: Environment, nativeRootOf: NativeRootFn, detect: DetectPane): Promise<Admission> {
   const sessionId = ctx.sessionManager.getSessionId();
   const profile: Profile = verifyManifest(manifest);
   if ((environment.STARTUP_ROOT === undefined || resolve(environment.STARTUP_ROOT) !== manifest.startupRoot) || (environment.JP_SKILLS_HOME === undefined || resolve(environment.JP_SKILLS_HOME) !== manifest.skillsHome) ||
@@ -111,19 +88,17 @@ export async function attach(host: HostAPI, ctx: NativeContext, manifest: Launch
   const sessionFile = ctx.sessionManager.getSessionFile();
   if (ctx.sessionManager.getSessionId() !== sessionId) throw new StartupBootError("Native session changed while resolving admission identity");
   const nativeSession: string = root.nativeSession;
-  const paneId = manifest.backend === "tern"
-    ? (await paneEnvironment(environment, "tern")).paneId
-    : environment.HERDR_PANE_ID?.trim() || (await paneEnvironment(environment, "herdr")).paneId;
-  const agentSessionId: string | null = manifest.harness === "omp" ? ctx.sessionManager.getSessionId() : null;
-  const client: EmployeeClient = await connectEmployee({ socketPath: manifest.socketPath, credential: manifest.credential, source: manifest.source, nativeSession, paneId, ...(manifest.backend === "tern" ? { pid: process.pid } : {}), ...(agentSessionId === null ? {} : { agentSessionId }) });
+  const { paneId } = await detect();
+  const agentSessionId: string = ctx.sessionManager.getSessionId();
+  const client: EmployeeClient = await connectEmployee({ socketPath: manifest.socketPath, credential: manifest.credential, source: manifest.source, nativeSession, paneId, pid: process.pid, agentSessionId });
   if (ctx.sessionManager.getSessionId() !== sessionId || ctx.sessionManager.getSessionFile() !== sessionFile) { client.close(); throw new StartupBootError("Native session changed during admission"); }
-  const settingsReport = manifest.harness === "omp" && agentSessionId !== null ? createOmpSettingsSampler({ nativeSession, agentSessionId, now: Date.now, refreshMs: 30000, read: () => {
+  const settingsReport = manifest.harness === "omp" ? createOmpSettingsSampler({ nativeSession, agentSessionId, now: Date.now, refreshMs: 30000, read: () => {
       const current = host.pi.AgentRegistry.global().get(ctx.agent.id);
-      if (agentSessionId === null || current?.kind !== "main" || current.parentId !== undefined || current.session === null || current.session.sessionManager.getSessionId() !== agentSessionId || current.session.sessionManager.getSessionFile() !== root.nativeSession)
+      if (current?.kind !== "main" || current.parentId !== undefined || current.session === null || current.session.sessionManager.getSessionId() !== agentSessionId || current.session.sessionManager.getSessionFile() !== root.nativeSession)
         { client.close(); throw new StartupBootError("OMP settings observation no longer matches the admitted native root session"); }
       return current.session;
     } }) : undefined;
-  const bridge = installEmployeeBridge(host, { client, ctx, intervalMs: 1000, instructions: profileText(profile), lastAssistant: root.lastAssistant, ...(manifest.backend === "tern" ? { tern: { paneId, nativeSession } } : {}), ...(settingsReport === undefined ? {} : { settingsReport }) });
+  const bridge = installEmployeeBridge(host, { client, ctx, intervalMs: 1000, instructions: profileText(profile), lastAssistant: root.lastAssistant, lifecycle: { paneId, file: root.file }, ...(settingsReport === undefined ? {} : { settingsReport }) });
   try { await bridge.poll(); }
   catch (error: unknown) { bridge.close(); throw error; }
   const directory: string = join(manifest.startupRoot, "input-receipts");
@@ -301,9 +276,9 @@ export async function receive(admission: Admission, event: unknown): Promise<str
   return id;
 }
 export function installLaunchedEmployee(host: HostAPI, manifestPath: string): void {
-  installLaunchedEmployeeWith(host, manifestPath, nativeRoot);
+  installLaunchedEmployeeWith(host, manifestPath, nativeRoot, () => detectTerminal());
 }
-export function installLaunchedEmployeeWith(host: HostAPI, manifestPath: string, root: NativeRootFn): void {
+export function installLaunchedEmployeeWith(host: HostAPI, manifestPath: string, root: NativeRootFn, detect: DetectPane): void {
   let admitted: Admission | null = null;
   let failure: string | null = null;
   let failureTurnPending: boolean = false;
@@ -314,7 +289,7 @@ export function installLaunchedEmployeeWith(host: HostAPI, manifestPath: string,
     let manifest: LaunchManifest | null = null;
     try {
       manifest = manifestSchema.parse(readPrivateJson(manifestPath));
-      const next = await attach(host, ctx, manifest, process.env, root);
+      const next = await attach(host, ctx, manifest, process.env, root, detect);
       if (stopped) { await next.close(); return; }
       admitted = next;
       failure = inputBlock(next);

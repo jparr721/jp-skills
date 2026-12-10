@@ -1,13 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync } from "node:fs";
+import { existsSync, realpathSync } from "node:fs";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { ExtensionAPI } from "@oh-my-pi/pi-coding-agent";
 import { BoundedWorkflowHost } from "./src/workflow-host";
 import { connectWorkflowBridge, readRunManifest, startWorkflowBridge, type WorkflowBridge, type WorkflowBridgeClient } from "./src/workflow-bridge";
 import { createWorkflowBridgeLauncher, type WorkflowLaunchReceipt, type WorkflowLaunchRequest } from "./src/workflow-bridge-launch";
-import { createTernCommandRunner, createTernRuntime, ternContext, ternParentPid } from "./src/tern-runtime";
-import { createHerdrRuntime, herdrContext, runHerdrCommand } from "./src/herdr-runtime";
+import { createTerminalRuntime, detectTerminal } from "./src/terminal-runtime";
 
 /** Load explicitly with `omp --extension=/absolute/path/to/bounded-entry.ts`.
  * State is session-local: a restart or another host is not an inherited run. */
@@ -210,7 +209,7 @@ export default function boundedEntry(pi: ExtensionAPI): void {
       return result({ reservationId: params.reservationId, outcome, nativeJobId: job.id });
     },
   });
-  pi.registerTool({ name: "bounded_launch", label: "Launch inherited bounded host", description: "Allocate one Tern or Herdr pane with a private inherited manifest. Never retry an uncertain launch with another key.", parameters: z.object({ scopeId: text, launchKey: text, backend: z.enum(["tern", "herdr"]), cwd: text, directive: z.string().trim().min(1).max(16000), name: z.string().regex(/^[a-z][a-z0-9_-]{0,31}$/).optional() }),
+  pi.registerTool({ name: "bounded_launch", label: "Launch inherited bounded host", description: "Allocate one pane in the detected registered terminal with a private inherited manifest. Never retry an uncertain launch with another key.", parameters: z.object({ scopeId: text, launchKey: text, cwd: text, directive: z.string().trim().min(1).max(16000) }),
     async execute(_id, params, _signal, _update, ctx) {
       const current = authority(ctx, params.scopeId);
       if (ctx.agent.id !== owner) throw new Error("Only the root owner can allocate bounded hosts");
@@ -265,30 +264,9 @@ export default function boundedEntry(pi: ExtensionAPI): void {
         if (value !== undefined) environment[key] = value;
       }
       const directive = `Call bounded_attach first. Your inherited scope and review deferral are enforced by the host. Perform this owner assignment and report the actual result: ${params.directive}`;
-      if (params.backend === "tern") {
-        const pane = process.env.TERN_PANE;
-        const socket = process.env.TERN_PANE_SOCKET || process.env.TERN_DAEMON_SOCKET;
-        if (!pane || !socket || (process.env.TERN_PANE_SOCKET && process.env.TERN_DAEMON_SOCKET && process.env.TERN_PANE_SOCKET !== process.env.TERN_DAEMON_SOCKET)) throw new Error("Current Tern pane and consistent daemon socket are required");
-        const binary = process.env.TERN_BIN_PATH || process.env.TERN_EXE || "tern";
-        const window = process.env.TERN_WINDOW_KEY ?? "";
-        const run = createTernCommandRunner({ socket, timeoutMs: 35000 });
-        const location = await ternContext({ binary, window, blockId: pane, run });
-        const runtime = createTernRuntime({ binary, window, sessionId: location.sessionId, run, parentPid: ternParentPid });
-        await runtime.check();
-        return result(await launcher.launch({ kind: "tern", runtime, parentBlockId: pane, scopeId: params.scopeId, launchKey: params.launchKey, cwd, env: environment, argv: [omp, ...args, directive] }));
-      }
-      if (process.env.HERDR_ENV !== "1") throw new Error("Herdr launch requires the current Herdr pane");
-      const binary = process.env.HERDR_BIN_PATH || "herdr";
-      const status = execFileSync(binary, ["integration", "status"], { encoding: "utf8" });
-      const integrationMatch = /^omp: current \(v[1-9][0-9]*\) \((.+)\)$/m.exec(status);
-      if (!integrationMatch?.[1]) throw new Error("Herdr's managed OMP integration is not installed and current");
-      const integration = realpathSync(integrationMatch[1]);
-      const source = readFileSync(integration, "utf8");
-      if (!/^\/\/ HERDR_INTEGRATION_ID=omp$/m.test(source) || !/^\/\/ HERDR_INTEGRATION_VERSION=[1-9][0-9]*$/m.test(source)) throw new Error("Herdr OMP integration has invalid headers");
-      const location = await herdrContext({ binary, session: process.env.HERDR_SESSION || null });
-      const runtime = createHerdrRuntime({ binary, session: location.session, workspaceId: location.workspaceId, run: runHerdrCommand });
-      await runtime.check();
-      return result(await launcher.launch({ kind: "herdr", runtime, parentPaneId: location.paneId, scopeId: params.scopeId, launchKey: params.launchKey, cwd, env: environment, name: params.name ?? "bounded-worker", harness: "omp", args: [...args, "--extension", integration, directive] }));
+      const self = await detectTerminal();
+      const runtime = createTerminalRuntime({ terminal: self.terminal, selfPaneId: self.paneId });
+      return result(await launcher.launch({ runtime, near: self.paneId, scopeId: params.scopeId, launchKey: params.launchKey, cwd, env: environment, argv: [omp, ...args, directive] }));
     },
   });
   pi.registerTool({ name: "bounded_attach", label: "Attach inherited assignment", description: "Attach the owner-issued environment capability; inherited review is deferred to the parent.", parameters: z.object({}),

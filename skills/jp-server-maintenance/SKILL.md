@@ -6,7 +6,7 @@ description: Use when doing server maintenance, patching, rebooting, or debuggin
 # Server Maintenance
 
 ## Pane access
-Pane orchestration is optional for server maintenance. Use an available authorized environment integration, including Tern or Herdr, only when pane work is needed; otherwise continue in-process. Remote pane work requires the user's explicit host and session scope.
+Pane orchestration is optional for server maintenance. Use an available authorized environment integration, including a registered terminal, only when pane work is needed; otherwise continue in-process. Remote pane work requires the user's explicit host and session scope.
 
 ## Overview
 Named server maps to one stable on-disk record. Ask once, persist, never re-ask.

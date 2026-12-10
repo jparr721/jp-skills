@@ -25,6 +25,8 @@ const source: Source = {
   loopPath: "/fixture/loop.md",
   loopRevision: "loop-hash",
 };
+const lifecycle = { paneId: "pane-1", file: "/fixture/session.jsonl" } as const;
+const idleSample = { paneId: "pane-1", pid: process.pid, sessionId: "employee-session", phase: "idle", pendingMessages: false } as const;
 type RequestRecord = Readonly<{ path: string; auth: string | null; body: Json }>;
 function serverFixture() {
   const directory: string = mkdtempSync(join(tmpdir(), "startup-employee-"));
@@ -87,6 +89,7 @@ async function connect(fixture: ReturnType<typeof serverFixture>): Promise<Emplo
     credential: "private-credential",
     nativeSession: "employee-session",
     paneId: "pane-1",
+    pid: process.pid,
     source,
   });
   cleanup.push(client.close);
@@ -131,7 +134,7 @@ function nativeFixture() {
   return { host, ctx, messages, timers, emit, setRunState: (nextIdle: boolean, nextPendingMessages: boolean): void => { idle = nextIdle; pendingMessages = nextPendingMessages; } };
 }
 
-test("Tern lifecycle samples authenticated native state and resumes sequence after reconnect", async () => {
+test("lifecycle samples authenticated native state and resumes sequence after reconnect", async () => {
   const fixture = serverFixture();
   fixture.admitError(Response.json({ connection: "private-connection", lifecycleSequence: 12 }));
   fixture.setPoll({ projection: "canonical", pendingMessageIds: [], waitReason: null, toolBlockReason: null });
@@ -139,7 +142,7 @@ test("Tern lifecycle samples authenticated native state and resumes sequence aft
   cleanup.push(client.close);
   const native = nativeFixture();
   native.setRunState(true, false);
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000, tern: { paneId: "1", nativeSession: "/fixture/session.jsonl" } });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000, lifecycle: { paneId: "1", file: "/fixture/session.jsonl" } });
   cleanup.push(bridge.close);
   await bridge.poll();
   await bridge.poll();
@@ -152,27 +155,27 @@ test("Tern lifecycle samples authenticated native state and resumes sequence aft
   expect(admission?.body).toMatchObject({ pid: process.pid, paneId: "1" });
   const polls = fixture.requests.filter((request) => request.path === "/poll");
   expect(polls.map((request) => request.auth)).toEqual(Array(4).fill("Bearer private-connection"));
-  const roots = polls.map((request) => z.object({ nativeRoot: z.object({ backend: z.literal("tern"), paneId: z.string(), pid: z.number(), sessionId: z.string(), sequence: z.number(), phase: z.string(), pendingMessages: z.boolean() }) }).parse(request.body).nativeRoot);
+  const roots = polls.map((request) => z.object({ nativeRoot: z.object({ paneId: z.string(), pid: z.number(), sessionId: z.string(), sequence: z.number(), phase: z.string(), pendingMessages: z.boolean() }) }).parse(request.body).nativeRoot);
   expect(roots).toEqual([
-    { backend: "tern", paneId: "1", pid: process.pid, sessionId: "employee-session", sequence: 13, phase: "idle", pendingMessages: false },
-    { backend: "tern", paneId: "1", pid: process.pid, sessionId: "employee-session", sequence: 13, phase: "idle", pendingMessages: false },
-    { backend: "tern", paneId: "1", pid: process.pid, sessionId: "employee-session", sequence: 14, phase: "working", pendingMessages: true },
-    { backend: "tern", paneId: "1", pid: process.pid, sessionId: "employee-session", sequence: 14, phase: "working", pendingMessages: true },
+    { paneId: "1", pid: process.pid, sessionId: "employee-session", sequence: 13, phase: "idle", pendingMessages: false },
+    { paneId: "1", pid: process.pid, sessionId: "employee-session", sequence: 13, phase: "idle", pendingMessages: false },
+    { paneId: "1", pid: process.pid, sessionId: "employee-session", sequence: 14, phase: "working", pendingMessages: true },
+    { paneId: "1", pid: process.pid, sessionId: "employee-session", sequence: 14, phase: "working", pendingMessages: true },
   ]);
 });
 
-test("Tern lifecycle retries an unacknowledged state before publishing a newer state", async () => {
+test("lifecycle retries an unacknowledged state before publishing a newer state", async () => {
   const fixture = serverFixture();
   fixture.setPoll({ projection: "canonical", pendingMessageIds: [], waitReason: null, toolBlockReason: null });
   const client = await connectEmployee({ socketPath: fixture.socketPath, credential: "private-credential", nativeSession: "/fixture/session.jsonl", agentSessionId: "employee-session", paneId: "1", pid: process.pid, source });
   cleanup.push(client.close);
-  const idle = { backend: "tern" as const, paneId: "1", pid: process.pid, sessionId: "employee-session", phase: "idle" as const, pendingMessages: false };
+  const idle = { paneId: "1", pid: process.pid, sessionId: "employee-session", phase: "idle" as const, pendingMessages: false };
   const working = { ...idle, phase: "working" as const, pendingMessages: true };
-  await client.poll(undefined, idle);
+  await client.poll(idle);
   fixture.pollError(Response.json({ error: "offline" }, { status: 503 }));
-  await expect(client.poll(undefined, working)).rejects.toThrow("503");
+  await expect(client.poll(working)).rejects.toThrow("503");
   fixture.clearPollError();
-  await client.poll(undefined, idle);
+  await client.poll(idle);
   const roots = fixture.requests.filter((request) => request.path === "/poll").map((request) =>
     z.object({ nativeRoot: z.object({ phase: z.string(), sequence: z.number() }) }).parse(request.body).nativeRoot);
   expect(roots).toEqual([
@@ -183,20 +186,20 @@ test("Tern lifecycle retries an unacknowledged state before publishing a newer s
   ]);
 });
 
-test("Tern hook activity cannot attest idle and changed native roots fail closed", async () => {
+test("hook activity cannot attest idle and changed native roots fail closed", async () => {
   const fixture = serverFixture();
   fixture.setPoll({ projection: "canonical", pendingMessageIds: [], waitReason: null, toolBlockReason: null });
   const client = await connectEmployee({ socketPath: fixture.socketPath, credential: "private-credential", nativeSession: "/fixture/session.jsonl", agentSessionId: "employee-session", paneId: "1", pid: process.pid, source });
   cleanup.push(client.close);
   const native = nativeFixture();
   native.setRunState(true, false);
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000, tern: { paneId: "1", nativeSession: "/fixture/session.jsonl" } });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000, lifecycle: { paneId: "1", file: "/fixture/session.jsonl" } });
   cleanup.push(bridge.close);
   await bridge.poll();
   await native.emit("before_agent_start", { systemPrompt: [] }, native.ctx);
   const polls = fixture.requests.filter((request) => request.path === "/poll");
   expect(polls[1]?.body).toMatchObject({ nativeRoot: { phase: "working", sequence: 2 } });
-  await expect(client.poll(undefined, { backend: "tern", paneId: "other", pid: process.pid, sessionId: "employee-session", phase: "idle", pendingMessages: false })).rejects.toThrow("identity");
+  await expect(client.poll({ paneId: "other", pid: process.pid, sessionId: "employee-session", phase: "idle", pendingMessages: false })).rejects.toThrow("identity");
   await native.emit("session_start", {}, { ...native.ctx, sessionManager: { ...native.ctx.sessionManager, getSessionId: () => "different" } });
   await expect(bridge.poll()).rejects.toThrow("closed");
 });
@@ -206,7 +209,7 @@ test("native idle reconciliation releases capacity held by a context-only side r
   fixture.setPoll({ projection: "canonical", pendingMessageIds: [], waitReason: null, toolBlockReason: null });
   const client = await connect(fixture);
   const native = nativeFixture();
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await native.emit("context", { messages: [] }, native.ctx);
   native.setRunState(true, true);
@@ -224,7 +227,7 @@ test("an idle reattached native root reconciles a reservation from its prior pro
   const client = await connect(fixture);
   const native = nativeFixture();
   native.setRunState(true, false);
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await bridge.poll();
   await bridge.poll();
@@ -248,20 +251,20 @@ test("admission binds actual session and source then uses connection token witho
   const fixture = serverFixture();
   const client = await connect(fixture);
   expect(await client.request({ kind: "claim" })).toEqual({ accepted: true, messageStatus: "pending" });
-  expect(await client.poll()).toEqual({
+  expect(await client.poll(idleSample)).toEqual({
     projection: "COMPLETE CANONICAL ROLE AND LOOP",
     pendingMessageIds: ["own-cue-1"],
     toolBlockReason: null,
     waitReason: "Settle your active claim before waiting",
   });
   expect(fixture.requests).toEqual([
-    { path: "/admit", auth: null, body: { credential: "private-credential", nativeSession: "employee-session", paneId: "pane-1", source } },
+    { path: "/admit", auth: null, body: { credential: "private-credential", nativeSession: "employee-session", pid: process.pid, paneId: "pane-1", source } },
     { path: "/command", auth: "Bearer private-connection", body: { kind: "claim" } },
-    { path: "/poll", auth: "Bearer private-connection", body: null },
+    { path: "/poll", auth: "Bearer private-connection", body: { nativeRoot: { ...idleSample, sequence: 1 } } },
   ]);
   client.close();
   await expect(client.request({ kind: "claim" })).rejects.toThrow("closed");
-  await expect(client.poll()).rejects.toThrow("closed");
+  await expect(client.poll(idleSample)).rejects.toThrow("closed");
 });
 
 test("command errors include endpoint status and body without retrying or exposing credentials", async () => {
@@ -284,17 +287,17 @@ test("repeated rejected claim commands are suppressed until canonical claim stat
   const fixture = serverFixture();
   const client = await connect(fixture);
   fixture.setPoll({ projection: "STARTUP_CLAIMS=active-claim", pendingMessageIds: [], toolBlockReason: null, waitReason: null });
-  await client.poll();
+  await client.poll(idleSample);
   fixture.commandError(new Response("Employee already has an unresolved claim", { status: 409 }));
   await expect(client.request({ kind: "claim" })).rejects.toThrow("unresolved claim");
   await expect(client.request({ kind: "claim" })).rejects.toThrow("duplicate command suppressed");
   expect(fixture.requests.filter((request) => request.path === "/command")).toHaveLength(1);
   expect(client.settlementBlock()).not.toBeNull();
-  await client.poll();
+  await client.poll(idleSample);
   await expect(client.request({ kind: "claim" })).rejects.toThrow("duplicate command suppressed");
   expect(fixture.requests.filter((request) => request.path === "/command")).toHaveLength(1);
   fixture.setPoll({ projection: "STARTUP_CLAIMS=reconciled-claim", pendingMessageIds: [], toolBlockReason: null, waitReason: null });
-  await client.poll();
+  await client.poll(idleSample);
   fixture.commandError(Response.json({ claim: null }));
   expect(await client.request({ kind: "claim" })).toEqual({ claim: null });
 });
@@ -330,16 +333,16 @@ test("invalid admission receipt and malformed poll response fail at the boundary
   fixture.admitError(Response.json({ connection: "private-connection" }));
   const client = await connect(fixture);
   fixture.pollError(Response.json({ projection: "", pendingMessageIds: [7], toolBlockReason: null, waitReason: null }));
-  await expect(client.poll()).rejects.toThrow("/poll");
+  await expect(client.poll(idleSample)).rejects.toThrow("/poll");
   fixture.pollError(new Response("not JSON", { status: 200 }));
-  await expect(client.poll()).rejects.toThrow("JSON");
+  await expect(client.poll(idleSample)).rejects.toThrow("JSON");
 });
 
 test("an idle native session recovers a stranded queued wake without queuing turns while busy", async () => {
   const fixture = serverFixture();
   const client = await connect(fixture);
   const native = nativeFixture();
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await bridge.poll();
   expect(native.messages).toHaveLength(0);
@@ -356,7 +359,7 @@ test("a thousand durable messages produce one native wake and wait behind an alr
   native.setRunState(true, false);
   const pending = Array.from({ length: 1000 }, (_, i) => `cue-${i}`);
   fixture.setPoll({ projection: "canonical", pendingMessageIds: pending, toolBlockReason: null, waitReason: "Drain inbox" });
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await bridge.poll();
   expect(native.messages).toHaveLength(1);
@@ -378,7 +381,7 @@ test("unchanged durable work does not buy another model turn just because time p
   const client = await connect(fixture);
   const native = nativeFixture();
   native.setRunState(true, false);
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await bridge.poll();
   native.setRunState(false, false);
@@ -400,7 +403,7 @@ test("new inbox messages coalesce behind one scheduled native wake", async () =>
   const client = await connect(fixture);
   const native = nativeFixture();
   native.setRunState(true, true);
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await bridge.poll();
   fixture.setPoll({ projection: "canonical", pendingMessageIds: ["own-cue-1", "new-cue"], toolBlockReason: null, waitReason: "Drain inbox" });
@@ -413,7 +416,7 @@ test("context-only native continuation consumes its queued wake and admits the n
   const client = await connect(fixture);
   const native = nativeFixture();
   native.setRunState(true, false);
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   for (let check = 0; check < 5; check += 1) {
     fixture.setPoll({ projection: `check-${check}`, pendingMessageIds: [`duty-${check}`], toolBlockReason: null, waitReason: "Drain duty" });
@@ -433,7 +436,7 @@ test("provider failure parks inference while polling continues, until explicit r
   const client = await connect(fixture);
   const native = nativeFixture();
   native.setRunState(true, false);
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await native.emit("message_end", { message: { role: "assistant", stopReason: "error", errorStatus: 403, errorMessage: "Weekly budget exhausted" } }, native.ctx);
   await native.emit("message_end", { message: { role: "assistant", stopReason: "error", errorStatus: 403 } }, native.ctx);
@@ -461,7 +464,7 @@ test("restored provider failure stays parked across reattachment and connection 
   const client = await connect(fixture);
   const native = nativeFixture();
   native.setRunState(true, false);
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000, lastAssistant: { role: "assistant", stopReason: "error" } });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000, lastAssistant: { role: "assistant", stopReason: "error" } });
   cleanup.push(bridge.close);
   await bridge.poll();
   fixture.pollError(new Response("offline", { status: 503 }));
@@ -482,7 +485,7 @@ test("bridge injects canonical projection only into the bound root and deduplica
   const client = await connect(fixture);
   const native = nativeFixture();
   native.setRunState(true, false);
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await bridge.poll();
   await bridge.poll();
@@ -517,7 +520,7 @@ test("changing Startup state preserves the system prompt and the complete conver
   const client = await connect(fixture);
   const native = nativeFixture();
   const instructions: string = "COMPLETE CANONICAL ROLE AND LOOP";
-  const input = { client, ctx: native.ctx, intervalMs: 60000, instructions };
+  const input = { client, ctx: native.ctx, lifecycle, intervalMs: 60000, instructions };
   const bridge = installEmployeeBridge(native.host, input);
   cleanup.push(bridge.close);
   const history = [
@@ -548,7 +551,7 @@ test("bridge polling failure blocks stale employee actions and visibly reports c
   const fixture = serverFixture();
   const client = await connect(fixture);
   const native = nativeFixture();
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await bridge.poll();
   fixture.pollError(new Response("coordinator unavailable", { status: 503 }));
@@ -568,7 +571,7 @@ test("native timer coalesces in-flight polls and session mismatch cannot inherit
   let resume: (value: Response) => void = () => { throw new Error("Poll is not waiting"); };
   fixture.delayPoll(new Promise<Response>((resolve) => { resume = resolve; }));
   const native = nativeFixture();
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 5 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 5 });
   cleanup.push(bridge.close);
   const first: Promise<void> = bridge.poll();
   const second: Promise<void> = bridge.poll();
@@ -588,7 +591,7 @@ test("native timer coalesces in-flight polls and session mismatch cannot inherit
   expect(await native.emit("session_stop", {}, foreign)).toBeUndefined();
   await native.emit("session_shutdown", {}, native.ctx);
   expect(native.timers.size).toBe(0);
-  await expect(client.poll()).rejects.toThrow("closed");
+  await expect(client.poll(idleSample)).rejects.toThrow("closed");
 });
 
 test("closing client aborts an outstanding poll without resubmission", async () => {
@@ -596,7 +599,7 @@ test("closing client aborts an outstanding poll without resubmission", async () 
   const client = await connect(fixture);
   let resume: (value: Response) => void = () => { throw new Error("Poll is not waiting"); };
   fixture.delayPoll(new Promise<Response>((resolve) => { resume = resolve; }));
-  const pending: Promise<unknown> = client.poll().catch((error: unknown) => error);
+  const pending: Promise<unknown> = client.poll(idleSample).catch((error: unknown) => error);
   await Bun.sleep(10);
   client.close();
   const error: unknown = await pending;
@@ -610,7 +613,7 @@ test("native root turns acquire and release capacity without producing completio
   const fixture = serverFixture();
   const client = await connect(fixture);
   const native = nativeFixture();
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await native.emit("before_agent_start", { systemPrompt: ["base"] }, native.ctx);
   await native.emit("agent_end", { willContinue: true }, native.ctx);
@@ -622,7 +625,7 @@ test("a persistent blocked stop reason gets one continuation and then parks", as
   const fixture = serverFixture();
   const client = await connect(fixture);
   const native = nativeFixture();
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await bridge.poll();
   expect(await native.emit("session_stop", {}, native.ctx)).toHaveProperty("continue", true);
@@ -633,7 +636,7 @@ test("synthetic context cannot reach a provider when root capacity admission is 
   const fixture = serverFixture();
   const client = await connect(fixture);
   const native = nativeFixture();
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   fixture.commandError(Response.json({ error: "capacity" }, { status: 403 }));
   await native.emit("context", { messages: [] }, native.ctx);
@@ -646,7 +649,7 @@ test("polling refuses lost authority without replaying work or captured settings
   const client = await connect(fixture);
   await client.request({ kind: "settle", resultId: "saved" });
   fixture.loseEpoch();
-  await expect(client.poll()).rejects.toThrow("403");
+  await expect(client.poll(idleSample)).rejects.toThrow("403");
   expect(fixture.requests.filter((r) => r.path === "/admit")).toHaveLength(1);
   expect(fixture.requests.filter((r) => r.path === "/command")).toHaveLength(1);
 });
@@ -656,7 +659,7 @@ test("reconciliation blocks technical mutations while retaining typed reporting 
   const client = await connect(fixture);
   fixture.setPoll({ projection: "canonical", pendingMessageIds: [], waitReason: "Recover claim", toolBlockReason: "Claim requires reconciliation" });
   const native = nativeFixture();
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await bridge.poll();
   expect(await native.emit("tool_call", { toolName: "bash", input: { command: "write" } }, native.ctx)).toEqual({ block: true, reason: "Claim requires reconciliation" });
@@ -669,7 +672,7 @@ test("a missed native capacity release is retried after read-only connection rec
   const fixture = serverFixture();
   const client = await connect(fixture);
   const native = nativeFixture();
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await native.emit("before_agent_start", { systemPrompt: [] }, native.ctx);
   fixture.commandError(new Response("temporarily offline", { status: 503 }));
@@ -685,7 +688,7 @@ test("transport errors retain socket, error code and timing without exposing cre
   cleanup.push(() => rmSync(directory, { recursive: true, force: true }));
   const socketPath = join(directory, "missing.sock");
   let caught: unknown = null;
-  try { await connectEmployee({ socketPath, credential: "private-credential", nativeSession: "session", paneId: "pane", source }); }
+  try { await connectEmployee({ socketPath, credential: "private-credential", nativeSession: "session", paneId: "pane", pid: process.pid, source }); }
   catch (error: unknown) { caught = error; }
   expect(caught).toBeInstanceOf(Error);
   const detail = caught instanceof Error ? caught.message : "missing error";
@@ -702,7 +705,7 @@ test("bridge emits one recovery notice per failed connection episode and no init
   fixture.setPoll({ projection: "canonical", pendingMessageIds: [], toolBlockReason: null, waitReason: null });
   const client = await connect(fixture);
   const native = nativeFixture();
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await bridge.poll();
   expect(native.messages).toHaveLength(0);
@@ -728,11 +731,11 @@ test("repeated transport failures with different elapsed times emit one unavaila
   const native = nativeFixture();
   fixture.disconnect();
   let transport: unknown = null;
-  try { await client.poll(); } catch (error: unknown) { transport = error; }
+  try { await client.poll(idleSample); } catch (error: unknown) { transport = error; }
   if (!(transport instanceof EmployeeTransportError)) throw new Error("Expected the real Unix transport error");
   const diagnostic = transport.diagnostic;
   let elapsedMs = 1;
-  const bridge = installEmployeeBridge(native.host, { instructions, client: { ...client, poll: async () => { throw new EmployeeTransportError({ ...diagnostic, elapsedMs: elapsedMs++ }); } }, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client: { ...client, poll: async () => { throw new EmployeeTransportError({ ...diagnostic, elapsedMs: elapsedMs++ }); } }, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await expect(bridge.poll()).rejects.toThrow("/poll");
   await expect(bridge.poll()).rejects.toThrow("/poll");
@@ -744,7 +747,7 @@ test("recovery wakes an idle root to settle its stranded claim without waking a 
   fixture.setPoll({ projection: "canonical", pendingMessageIds: [], toolBlockReason: null, waitReason: "Settle or explicitly reconcile your outstanding claim before ending." });
   const client = await connect(fixture);
   const native = nativeFixture(); native.setRunState(true, false);
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 }); cleanup.push(bridge.close);
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 }); cleanup.push(bridge.close);
   await bridge.poll();
   fixture.pollError(new Response("outage", { status: 503 }));
   await expect(bridge.poll()).rejects.toThrow("503");
@@ -758,7 +761,7 @@ test("deterministic settlement retries are suppressed across healthy polling and
   fixture.setPoll({ projection: 'canonical\nSTARTUP_CLAIMS={"generation":1,"claims":[{"id":"one","status":"active"}]}', pendingMessageIds: ["new-mail"], toolBlockReason: null, waitReason: "Settle your outstanding claim" });
   const client = await connect(fixture);
   const native = nativeFixture();
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000 });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000 });
   cleanup.push(bridge.close);
   await bridge.poll();
   fixture.commandError(Response.json({ error: "ClaimSettlementError", message: "Inspect the existing cue", recovery: { code: "settlement_conflict", retryable: false, action: "Correct result.outgoing; do not repeat the unchanged request", employeeId: "dev-1", generation: 1, claimId: "one" } }, { status: 409 }));
@@ -825,7 +828,7 @@ test("a submitted Claude prompt clears a provider pause like native root input",
   const client = await connect(fixture);
   const native = nativeFixture();
   native.setRunState(true, false);
-  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, intervalMs: 60000, lastAssistant: { role: "assistant", stopReason: "error" } });
+  const bridge = installEmployeeBridge(native.host, { instructions, client, ctx: native.ctx, lifecycle, intervalMs: 60000, lastAssistant: { role: "assistant", stopReason: "error" } });
   cleanup.push(bridge.close);
   fixture.setPoll({ projection: "canonical", pendingMessageIds: ["new-duty"], toolBlockReason: null, waitReason: "Drain inbox" });
   await bridge.poll();

@@ -2,6 +2,16 @@
 
 `VERSION` at the repo root is the version source of truth. The installed copy lives in `<canonical-home>/config.json` (`installed_version`); canonical home is `$JP_SKILLS_HOME`, else `$XDG_CONFIG_HOME/jp-skills`, else `~/.config/jp-skills`.
 
+## [11.0.0] - 2026-12-10
+
+Breaking: Tern support is removed. No terminal tool is built into the repo. A terminal is now a registry entry that you register once with `jp-workers`. A Startup root that an older runtime saved is refused, so boot a new root. The scripts need Python 3.11 or newer.
+
+- Add `jp-workers`: a registry of terminals and agents, and one script (`scripts/workers.py`) that starts, watches, reads and closes worker agents in panes. An entry is a JSON file of command templates. It needs `detect`, `spawn`, `close` and `process`. The verbs `split`, `status`, `send` and `capture` are optional. The script saves an entry only after a self-test passes, and `check` reports drift after the CLI changes. A launch key is used once, and an unclear launch is never repeated. `hooks install` adds one session-start hook for Claude Code and Codex that names the detected terminal. The agent runs it on first use, and `jp-upgrading-jp-skills` runs it on each upgrade.
+- Add `jp-project`: a named project with standing instructions, knowledge, a task ledger and a log. The lead turns each request into tasks and runs each task in a worker pane through `jp-workers`. By default the project belongs to the current folder, and the lead confirms it in one line. Without a registered terminal, the lead uses subagents.
+- Startup extension: `src/terminal-runtime.ts` replaces the two tool-specific runtimes and calls `workers.py`. Bindings and receipts carry a terminal name, a pane id and a pid. Each employee reports its own lifecycle state. Each delegation gets a new pane. `bounded_launch` takes `{scopeId, launchKey, cwd, directive}` and detects the terminal itself. `install-claude` no longer needs an agent hook from a terminal tool.
+- `jp-dark-factory`: `BACKEND` is `auto`, `in-process` or the name of a registered terminal. One neutral reference, `references/terminal-panes.md`, replaces the two per-tool files. `WORKER_AGENT` rules per tool, `PANE_LAYOUT` and `PANE_FOCUS` are removed.
+- `jp-hire`, `jp-startup`, `jp-pipeline`, `jp-server-maintenance`, `jp-filing-agent-tasks` and the jpstack tool map name "a registered terminal" in place of a tool.
+
 ## [10.4.0] - 2026-12-08
 
 - Add `jp-ui-best-practices`: loads for UI work on any stack, or on request to review a screen. It covers motivated visuals, plain copy, truthful status and errors, complete states and access. The project's own design language wins on taste. Smell catalog adapted from birep's [LLM UI Smells](https://gist.github.com/birep/bb865b2799d3f86d55fde62d7911afbb).

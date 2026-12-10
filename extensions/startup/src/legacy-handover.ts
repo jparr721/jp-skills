@@ -4,9 +4,15 @@ import { lstatSync, readFileSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { z } from "zod";
 import { encode, hostAdmitReceiptSchema, scopeSchema } from "./contracts";
-import { parseRuntimeHostConfig } from "./v7-launch";
 import { assertStartupPath } from "./boot";
 import { migrationName } from "./legacy-migration";
+
+/** Only the fields every saved runtime shape shares, so a root saved by an older runtime can still be asked to hand over. */
+const sourceConfigSchema = z.looseObject({
+  name: z.string().min(1), skillsHome: z.string().startsWith("/"), startupRoot: z.string().startsWith("/"), stateDirectory: z.string().startsWith("/"),
+  boundRoot: z.string().startsWith("/"), socketPath: z.string().startsWith("/"),
+  managerSession: z.string().min(1), managerFile: z.string().startsWith("/"), harness: z.literal("claude").optional(),
+});
 
 export async function requestLegacyHandover(input: Readonly<{ sourceRoot: string; targetRoot: string; migrationId: string; itemId: string; intentId: string }>): Promise<Readonly<{ state: "admitted" | "uncertain"; requestId: string; receipt: z.infer<typeof hostAdmitReceiptSchema> | null; recovery?: Readonly<{ postError: string; lookupError: string }> }>> {
   migrationName.parse(input.migrationId);
@@ -17,7 +23,7 @@ export async function requestLegacyHandover(input: Readonly<{ sourceRoot: string
   if (inside(sourceRoot, targetRoot) || inside(targetRoot, sourceRoot)) throw new Error("Legacy and destination roots must be separate");
   const privateFile = (name: string): string => { const path = join(sourceRoot, name); const stat = lstatSync(path); if (!stat.isFile() || stat.isSymbolicLink() || (stat.mode & 0o077) !== 0) throw new Error(`Legacy ${name} must be a private regular file`); return readFileSync(path, "utf8"); };
   const binding = z.strictObject({ scope: scopeSchema, executionLimit: z.number().int().positive().safe().nullable() }).parse(JSON.parse(privateFile("binding.json")));
-  const config = parseRuntimeHostConfig(JSON.parse(privateFile("runtime-config.json")));
+  const config = sourceConfigSchema.parse(JSON.parse(privateFile("runtime-config.json")));
   if (binding.scope.startupRoot !== sourceRoot || config.startupRoot !== sourceRoot || config.stateDirectory !== sourceRoot || config.name !== binding.scope.name || config.boundRoot !== binding.scope.boundRoot || config.skillsHome !== binding.scope.skillsHome || config.managerSession !== binding.scope.managerSession || !inside(sourceRoot, config.socketPath)) throw new Error("Legacy runtime configuration does not match its binding");
   const databasePath = join(sourceRoot, "staff.sqlite");
   assertStartupPath(sourceRoot, databasePath, "file");
@@ -39,7 +45,7 @@ export async function requestLegacyHandover(input: Readonly<{ sourceRoot: string
   const observed = z.object({ binding: z.object({ name: z.string(), host: z.string(), boundRoot: z.string(), home: z.string() }), staff: z.object({ rows: z.array(z.object({ id: z.string(), nativeSession: z.string().nullable() })) }).optional() }).parse(await status.json());
   if (observed.binding.name !== binding.scope.name || observed.binding.host !== binding.scope.host || observed.binding.boundRoot !== binding.scope.boundRoot || observed.binding.home !== binding.scope.skillsHome) throw new Error("Legacy host identity does not match binding");
   const native = observed.staff?.rows.find((employee) => employee.id === "manager")?.nativeSession;
-  const expectedNative = "harness" in config && config.harness === "claude" ? config.managerSession : config.managerFile;
+  const expectedNative = config.harness === "claude" ? config.managerSession : config.managerFile;
   if (native != null && native !== expectedNative) throw new Error("Legacy host native manager session does not match saved configuration");
   try {
     const response = await fetchOld("http://localhost/host/admit", { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });

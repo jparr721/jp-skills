@@ -5,6 +5,7 @@ import { dirname } from "node:path";
 import { BoundedWorkflowHost } from "../src/workflow-host";
 import { connectWorkflowBridge, readRunManifest, startWorkflowBridge, type WorkflowReceiptVerifier } from "../src/workflow-bridge";
 import { observeWorkflowBinding } from "../src/workflow-bridge-native";
+import { createFakeTerminal } from "./support/fake-terminal";
 const handoffItem = { itemId: "A", worktree: "/repo", head: "a".repeat(40), prNumber: 123 };
 const handoff = { items: [handoffItem] };
 
@@ -131,7 +132,7 @@ test("disconnect leaves a reserved assignment uncertain", async () => {
 test("run tokens attach only to an owner-pinned backend and correlate multiple receipts", async () => {
   const host = new BoundedWorkflowHost("pipeline", ["A"], 2);
   let owns = true;
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => owns } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => owns } };
   const bridge = await startWorkflowBridge(host, { acceptBoundHostReceipts: true });
   cleanup.push(bridge.close);
   const token = bridge.issueRun({ scopeId: host.rootId, binding });
@@ -151,20 +152,30 @@ test("run tokens attach only to an owner-pinned backend and correlate multiple r
   await expect(unbound.view()).rejects.toThrow();
 });
 
-test("Herdr binding requires one exact owner-pinned session and pane", async () => {
-  const observation = { workspaceId: "w", tabId: "t", paneId: "p", terminalId: "term", nativeSession: "session", harness: "omp" as const, name: "worker", state: "done" as const, stateSequence: 1, interactiveReady: true };
-  let rows = [observation];
-  const binding = { kind: "herdr" as const, runtime: { observe: async () => rows }, workspaceId: "w", tabId: "t", paneId: "p", terminalId: "term", nativeSession: "session", harness: "omp" as const };
+test("pane binding requires the pinned process to descend from the pane's own child", async () => {
+  const fake = createFakeTerminal();
+  const pane = await fake.runtime.spawn({ key: "bound", argv: ["omp"], cwd: "/repo", env: {} });
+  const child = fake.panes.get(pane.paneId)?.pid ?? -1;
+  fake.addProcess(70001, child);
+  const binding = { runtime: fake.runtime, terminal: pane.terminal, paneId: pane.paneId, pid: 70001 };
   expect(await observeWorkflowBinding(binding)).toBe(true);
-  rows = [observation, observation];
+  expect(await observeWorkflowBinding({ ...binding, pid: fake.self.pid ?? -1 })).toBe(false);
+  fake.failNextLookup();
   expect(await observeWorkflowBinding(binding)).toBe(false);
-  rows = [{ ...observation, nativeSession: "foreign" }];
+  fake.setPid(pane.paneId, 70002);
   expect(await observeWorkflowBinding(binding)).toBe(false);
+  fake.setPid(pane.paneId, child);
+  fake.exitProcess(70001);
+  expect(await observeWorkflowBinding(binding)).toBe(false);
+  fake.addProcess(70001, child);
+  fake.markAbsent(pane.paneId);
+  expect(await observeWorkflowBinding(binding)).toBe(false);
+  expect(await observeWorkflowBinding({ ...binding, runtime: { ownsProcess: async () => { throw new Error("lookup failed"); } } })).toBe(false);
 });
 
 test("run manifest is private, scoped and single-use", async () => {
   const { host, bridge } = await fixture();
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
   const prepared = bridge.prepareRunManifest({ scopeId: host.rootId });
   const path = prepared.path;
   expect(existsSync(path)).toBe(false);
@@ -209,7 +220,7 @@ test("role proof is bound to the reservation and independently validated before 
     validateRole: async ({ proof, nativeJobId }) => { observed.push(nativeJobId); return proof.evidence.implementation === "implemented"; },
   });
   cleanup.push(bridge.close);
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
   const client = await connectWorkflowBridge({ socket: bridge.socket, token: bridge.issueRun({ scopeId: host.rootId, binding }) });
   cleanup.push(client.close);
   await expect(client.reserveAssignment({ itemId: "A", assignmentKey: "invalid", role: { kind: "dev", worktree: "/outside" } })).rejects.toThrow("not authorized");
@@ -228,7 +239,7 @@ test("role proof never downgrades to ordinary completion without authority suppo
   const authority = { rootId: host.rootId, view: host.view.bind(host), nest: host.nest.bind(host), reserve: host.reserve.bind(host), settle: host.settle.bind(host) };
   const bridge = await startWorkflowBridge(authority, { acceptBoundHostReceipts: true, validateRoleAssignment: async () => true, validateRole: async () => true });
   cleanup.push(bridge.close);
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
   const client = await connectWorkflowBridge({ socket: bridge.socket, token: bridge.issueRun({ scopeId: host.rootId, binding }) });
   cleanup.push(client.close);
   const reservation = await client.reserveAssignment({ itemId: "A", assignmentKey: "dev", role: { kind: "dev", worktree: "/repo" } });
@@ -240,7 +251,7 @@ test("verified invalid role evidence settles the original assignment without gra
   const host = new BoundedWorkflowHost("pipeline", ["A"], 2);
   const bridge = await startWorkflowBridge(host, { acceptBoundHostReceipts: true, validateRoleAssignment: async () => true, validateReady: async () => true });
   cleanup.push(bridge.close);
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
   const client = await connectWorkflowBridge({ socket: bridge.socket, token: bridge.issueRun({ scopeId: host.rootId, binding }) });
   cleanup.push(client.close);
   const role = { kind: "architect" as const, worktree: "/repo" };
@@ -266,7 +277,7 @@ test("invalid evidence markers never bypass correlation, role identity, verifica
       } }),
     };
     let bindingChecks = 0;
-    const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => ++bindingChecks < (scenario === "binding" ? 2 : Infinity) } };
+    const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => ++bindingChecks < (scenario === "binding" ? 2 : Infinity) } };
     const bridge = await startWorkflowBridge(authority, { verifyTerminal: async () => {
       if (scenario === "verifier-throws") throw new Error("Verifier unavailable");
       return scenario === "verifier" ? null : scenario === "verifier-failed" ? "failed" : "completed";
@@ -299,7 +310,7 @@ test("disconnect during invalid role evidence verification cannot complete the a
   const host = new BoundedWorkflowHost("pipeline", ["A"], 2);
   const bridge = await startWorkflowBridge(host, { verifyTerminal: async () => { entered.resolve(); return release.promise; }, validateRoleAssignment: async () => true });
   cleanup.push(bridge.close);
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
   const client = await connectWorkflowBridge({ socket: bridge.socket, token: bridge.issueRun({ scopeId: host.rootId, binding }) });
   cleanup.push(client.close);
   const reservation = await client.reserveAssignment({ itemId: "A", assignmentKey: "architect", role: { kind: "architect", worktree: "/repo" } });
@@ -324,7 +335,7 @@ test("a lost completion response leaves the missing role evidence visible to the
   };
   const bridge = await startWorkflowBridge(authority, { acceptBoundHostReceipts: true, validateRoleAssignment: async () => true });
   cleanup.push(bridge.close);
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
   const client = await connectWorkflowBridge({ socket: bridge.socket, token: bridge.issueRun({ scopeId: host.rootId, binding }) });
   cleanup.push(client.close);
   const reservation = await client.reserveAssignment({ itemId: "A", assignmentKey: "architect", role: { kind: "architect", worktree: "/repo" } });
@@ -368,7 +379,7 @@ test("root handoff requires terminal assignments and revokes every descendant ca
   const authority = { rootId: host.rootId, view: host.view.bind(host), nest: host.nest.bind(host), reserve: host.reserve.bind(host), settle: host.settle.bind(host), finishRun: (scopeId: string, evidence: typeof handoff) => { finished.push({ scopeId, handoff: evidence }); } };
   const bridge = await startWorkflowBridge(authority, { acceptBoundHostReceipts: true, validateFinish: async () => true });
   cleanup.push(bridge.close);
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
   const token = bridge.issueRun({ scopeId: host.rootId, binding });
   const root = await connectWorkflowBridge({ socket: bridge.socket, token });
   cleanup.push(root.close);
@@ -391,7 +402,7 @@ test("failed canonical handoff revokes the run rather than permitting duplicate 
   const authority = { rootId: host.rootId, view: host.view.bind(host), nest: host.nest.bind(host), reserve: host.reserve.bind(host), settle: host.settle.bind(host), finishRun: () => { throw new Error("Claim changed"); } };
   const bridge = await startWorkflowBridge(authority, { acceptBoundHostReceipts: true, validateFinish: async () => true });
   cleanup.push(bridge.close);
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
   const client = await connectWorkflowBridge({ socket: bridge.socket, token: bridge.issueRun({ scopeId: host.rootId, binding }) });
   cleanup.push(client.close);
   const task = await client.reserveAssignment({ itemId: "A", assignmentKey: "dev" });
@@ -405,7 +416,7 @@ test("handoff rejects while a descendant host connection is still active", async
   const authority = { rootId: host.rootId, view: host.view.bind(host), nest: host.nest.bind(host), reserve: host.reserve.bind(host), settle: host.settle.bind(host), finishRun: () => { throw new Error("must not be called"); } };
   const bridge = await startWorkflowBridge(authority, { acceptBoundHostReceipts: true, validateFinish: async () => true });
   cleanup.push(bridge.close);
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
   const root = await connectWorkflowBridge({ socket: bridge.socket, token: bridge.issueRun({ scopeId: host.rootId, binding }) });
   cleanup.push(root.close);
   const nested = await root.nest("pipeline", ["A"], 2);
@@ -445,7 +456,7 @@ test("planner RPC reserves before accepting a correlated, owner-validated frozen
   };
   const bridge = await startWorkflowBridge(authority, { acceptBoundHostReceipts: true, validatePlan: async ({ plan }) => plan.targets.A?.[0] === "main" });
   cleanup.push(bridge.close);
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
   const client = await connectWorkflowBridge({ socket: bridge.socket, token: bridge.issueRun({ scopeId: host.rootId, binding }) });
   cleanup.push(client.close);
   await expect(client.reserveAssignment({ itemId: "A", assignmentKey: "dev" })).rejects.toThrow("graph is not frozen");
@@ -463,7 +474,7 @@ test("planner correlation mismatch is uncertain and cannot freeze or relaunch", 
   const authority = { rootId: host.rootId, view: host.view.bind(host), nest: host.nest.bind(host), reserve: host.reserve.bind(host), settle: host.settle.bind(host), reservePlan: () => randomUUID(), settlePlan: (_scope: string, _id: string, outcome: "failed" | "uncertain") => { outcomes.push(outcome); }, completePlan: () => { throw new Error("must not freeze"); } };
   const bridge = await startWorkflowBridge(authority, { acceptBoundHostReceipts: true, validatePlan: async () => true });
   cleanup.push(bridge.close);
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
   const client = await connectWorkflowBridge({ socket: bridge.socket, token: bridge.issueRun({ scopeId: host.rootId, binding }) });
   cleanup.push(client.close);
   const planner = await client.reservePlan();
@@ -478,7 +489,7 @@ test("readiness requires independent owner verification before canonical mutatio
   const authority = { rootId: host.rootId, view: host.view.bind(host), nest: host.nest.bind(host), reserve: host.reserve.bind(host), settle: host.settle.bind(host), readyItem: (_scope: string, itemId: string) => { ready.push(itemId); } };
   const bridge = await startWorkflowBridge(authority, { acceptBoundHostReceipts: true, validateReady: async (_scope, item) => item.prNumber === 123 });
   cleanup.push(bridge.close);
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
   const client = await connectWorkflowBridge({ socket: bridge.socket, token: bridge.issueRun({ scopeId: host.rootId, binding }) });
   cleanup.push(client.close);
   const item = { itemId: "A", worktree: "/repo", head: "a".repeat(40), prNumber: 123 };
@@ -493,7 +504,7 @@ test("factory handoff must exactly cover its frozen queue and forwards distinct 
   const authority = { rootId: host.rootId, view: host.view.bind(host), nest: host.nest.bind(host), reserve: host.reserve.bind(host), settle: host.settle.bind(host), finishRun: (_scopeId: string, evidence: unknown) => { received.push(evidence); } };
   const bridge = await startWorkflowBridge(authority, { acceptBoundHostReceipts: true, validateFinish: async () => true });
   cleanup.push(bridge.close);
-  const binding = { kind: "tern" as const, blockId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
+  const binding = { terminal: "fake", paneId: "4", pid: 123, runtime: { ownsProcess: async () => true } };
   const root = await connectWorkflowBridge({ socket: bridge.socket, token: bridge.issueRun({ scopeId: host.rootId, binding }) });
   cleanup.push(root.close);
   const task = await root.reserveAssignment({ itemId: "A", assignmentKey: "dev" });

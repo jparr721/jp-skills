@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { afterEach, expect, mock, test } from "bun:test";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -33,6 +34,7 @@ function useEnvironment(values: Readonly<Record<string, string>>): void {
   for (const [key, value] of Object.entries(values)) { previous.set(key, process.env[key]); process.env[key] = value; }
   cleanup.push(() => { for (const [key, value] of previous) { if (value === undefined) delete process.env[key]; else process.env[key] = value; } });
 }
+const pane = (paneId: string) => async () => ({ terminal: "fake", paneId });
 function coordinatorFixture() {
   const root: string = realpathSync(mkdtempSync(join(tmpdir(), "claude-host-")));
   cleanup.push(() => rmSync(root, { recursive: true, force: true }));
@@ -83,11 +85,11 @@ async function employeeFixture(options: Readonly<{ instructions: string | null; 
   mkdirSync(join(f.startupRoot, "launches"), { mode: 0o700 });
   const manifest: string = join(f.startupRoot, "launches", `${sessionId}.json`);
   writeFileSync(manifest, JSON.stringify({ socketPath: f.socketPath, credential: "private-credential", source: profile.source, employeeId: "dev-1", generation: 1, profile: "default", harness: "claude", skillsHome: f.skillsHome, startupRoot: f.startupRoot, skillsRoot: f.skillsRoot }), { mode: 0o600 });
-  useEnvironment({ HERDR_PANE_ID: "w1:p2", JP_SKILLS_HOME: f.skillsHome, STARTUP_ROOT: f.startupRoot, CLAUDE_CONFIG_DIR: f.startupRoot });
+  useEnvironment({ JP_SKILLS_HOME: f.skillsHome, STARTUP_ROOT: f.startupRoot, CLAUDE_CONFIG_DIR: f.startupRoot });
   const transcript: string = join(f.startupRoot, "projects", "fixture", `${sessionId}.jsonl`);
   const shim: ClaudeHost = createClaudeHost({ sessionId, cwd: f.root, instructions: options.instructions === null ? text : options.instructions, transcript: () => transcript, formatGuardMs: options.formatGuardMs });
   cleanup.push(() => shim.shutdown());
-  installLaunchedEmployeeWith(shim.host, manifest, claudeRoot({ sessionId, transcript: () => transcript }));
+  installLaunchedEmployeeWith(shim.host, manifest, claudeRoot({ sessionId, transcript: () => transcript }), pane("p2"));
   for (const armed of options.waiters) shim.armWaiter(armed.handle);
   await shim.start();
   return { ...f, shim, text };
@@ -109,7 +111,7 @@ test("Claude host lists the public Startup catalog and preserves image and manag
 
 test("an idle UserPromptSubmit admits the turn, injects live state and verifies the launch prompt suffix", async () => {
   const f = await employeeFixture(defaults);
-  expect(f.admissions).toEqual([{ credential: "private-credential", nativeSession: sessionId, paneId: "w1:p2", source: loadProfile({ skillsRoot: f.skillsRoot, role: "dev", employeeId: "dev-1", generation: 1 }).source }]);
+  expect(f.admissions).toEqual([{ credential: "private-credential", nativeSession: sessionId, agentSessionId: sessionId, pid: process.pid, paneId: "p2", source: loadProfile({ skillsRoot: f.skillsRoot, role: "dev", employeeId: "dev-1", generation: 1 }).source }]);
   const before: number = f.commands.length;
   const reply: ClaudeHookReply = await f.shim.hook(ups("do the work", "p1"));
   expect(reply).toEqual({ hookSpecificOutput: { hookEventName: "UserPromptSubmit", additionalContext: "LIVE STATE A" } });
@@ -246,11 +248,11 @@ test("a cue raised before any waiter is armed fires when the first waiter arrive
   mkdirSync(join(f.startupRoot, "launches"), { mode: 0o700 });
   const manifest: string = join(f.startupRoot, "launches", `${sessionId}.json`);
   writeFileSync(manifest, JSON.stringify({ socketPath: f.socketPath, credential: "private-credential", source: profile.source, employeeId: "dev-1", generation: 1, profile: "default", harness: "claude", skillsHome: f.skillsHome, startupRoot: f.startupRoot, skillsRoot: f.skillsRoot }), { mode: 0o600 });
-  useEnvironment({ HERDR_PANE_ID: "w1:p2", JP_SKILLS_HOME: f.skillsHome, STARTUP_ROOT: f.startupRoot, CLAUDE_CONFIG_DIR: f.startupRoot });
+  useEnvironment({ JP_SKILLS_HOME: f.skillsHome, STARTUP_ROOT: f.startupRoot, CLAUDE_CONFIG_DIR: f.startupRoot });
   const transcript: string = join(f.startupRoot, "projects", "fixture", `${sessionId}.jsonl`);
   const shim: ClaudeHost = createClaudeHost({ sessionId, cwd: f.root, instructions: profileText(profile), transcript: () => transcript, formatGuardMs: 10000 });
   cleanup.push(() => shim.shutdown());
-  installLaunchedEmployeeWith(shim.host, manifest, claudeRoot({ sessionId, transcript: () => transcript }));
+  installLaunchedEmployeeWith(shim.host, manifest, claudeRoot({ sessionId, transcript: () => transcript }), pane("p2"));
   await shim.start();
   await Bun.sleep(1300);
   const late: Waiter = waiter();
@@ -422,13 +424,12 @@ test("manager /startup new boots inside UserPromptSubmit through the unchanged V
   const cwd: string = join(f.root, "repo");
   mkdirSync(cwd);
   const transcript: string = join(f.startupRoot, "projects", "fixture", `${sessionId}.jsonl`);
-  const environment: Readonly<Record<string, string>> = { HERDR_ENV: "1", HERDR_SESSION: "fixture", HERDR_PANE_ID: "w1:p1", HERDR_WORKSPACE_ID: "w1", STARTUP_EXECUTION_LIMIT: "4", JP_SKILLS_HOME: f.skillsHome, STARTUP_ROOT: f.startupRoot, CLAUDE_CONFIG_DIR: f.startupRoot, XDG_CONFIG_HOME: f.configHome };
+  const environment: Readonly<Record<string, string>> = { STARTUP_EXECUTION_LIMIT: "4", JP_SKILLS_HOME: f.skillsHome, STARTUP_ROOT: f.startupRoot, CLAUDE_CONFIG_DIR: f.startupRoot, XDG_CONFIG_HOME: f.configHome };
   const shim: ClaudeHost = createClaudeHost({ sessionId, cwd, instructions: null, transcript: () => transcript, formatGuardMs: 10000 });
   cleanup.push(() => shim.shutdown());
   const launched: RuntimeHostConfig[] = [];
   installStartupV7(shim.host, {
-    skillsHome: f.skillsHome, startupRoot: null, skillsRoot: f.skillsRoot, environment, harness: "claude", root: claudeRoot({ sessionId, transcript: () => transcript }),
-    integration: () => "/fixture/claude/hooks/herdr-agent-state.sh",
+    skillsHome: f.skillsHome, startupRoot: null, skillsRoot: f.skillsRoot, environment, harness: "claude", root: claudeRoot({ sessionId, transcript: () => transcript }), detect: pane("p1"),
     nativeLimit: () => { throw new Error("Claude has no native limit"); },
     launch: async (config) => { launched.push(config); return { ...config, socketPath: f.socketPath }; },
   });
@@ -436,9 +437,9 @@ test("manager /startup new boots inside UserPromptSubmit through the unchanged V
   expect(launched).toHaveLength(0);
   const reply: ClaudeHookReply = await shim.hook(ups("/startup new claudeco", "p1"));
   expect(reply).not.toHaveProperty("decision");
-  expect(launched[0]).toMatchObject({ harness: "claude", name: "claudeco", managerSession: sessionId, managerFile: transcript, managerPaneId: "w1:p1" });
+  expect(launched[0]).toMatchObject({ harness: "claude", name: "claudeco", managerSession: sessionId, managerFile: transcript, terminal: "fake", managerPaneId: "p1", managerPid: process.pid });
   expect(launched[0]?.policy.executionLimit).toBe(4);
-  expect(f.admissions[0]).toMatchObject({ nativeSession: sessionId, paneId: "w1:p1" });
+  expect(f.admissions[0]).toMatchObject({ nativeSession: sessionId, paneId: "p1", pid: process.pid });
   expect(f.kinds()).toEqual(["receive", "route", "staff", "begin_turn", "begin_turn"]);
   expect(f.commands[0]).toMatchObject({ source: "interactive", raw: { text: "/startup new claudeco", images: [] } });
   expect(reply.systemMessage).toBe(JSON.stringify({ accepted: true }));
@@ -451,6 +452,48 @@ test("manager /startup new boots inside UserPromptSubmit through the unchanged V
   expect(failed).toMatchObject({ decision: "block" });
   expect(String(failed.reason)).toContain("Startup boot blocked");
   expect(existsSync(transcript)).toBe(false);
+});
+
+test("a saved Claude manager resumes from a new process only after /startup-retry authorizes the rebind", async () => {
+  const f = coordinatorFixture();
+  const cwd: string = join(f.root, "repo");
+  mkdirSync(cwd);
+  const transcript: string = join(f.startupRoot, "projects", "fixture", `${sessionId}.jsonl`);
+  const environment: Readonly<Record<string, string>> = { STARTUP_EXECUTION_LIMIT: "4", JP_SKILLS_HOME: f.skillsHome, STARTUP_ROOT: f.startupRoot, CLAUDE_CONFIG_DIR: f.startupRoot, XDG_CONFIG_HOME: f.configHome };
+  const boot = (launch: (config: RuntimeHostConfig, options?: Readonly<{ allowManagerRebind: boolean }>) => Promise<RuntimeHostConfig>): ClaudeHost => {
+    const shim: ClaudeHost = createClaudeHost({ sessionId, cwd, instructions: null, transcript: () => transcript, formatGuardMs: 10000 });
+    cleanup.push(() => shim.shutdown());
+    installStartupV7(shim.host, {
+      skillsHome: f.skillsHome, startupRoot: null, skillsRoot: f.skillsRoot, environment, harness: "claude", root: claudeRoot({ sessionId, transcript: () => transcript }), detect: pane("p1"),
+      nativeLimit: () => { throw new Error("Claude has no native limit"); }, launch,
+    });
+    return shim;
+  };
+  const first: RuntimeHostConfig[] = [];
+  const earlier = boot(async (config) => { first.push(config); return { ...config, socketPath: f.socketPath }; });
+  await earlier.start();
+  await earlier.hook(ups("/startup new claudeco", "p1"));
+  const saved = first[0];
+  if (saved === undefined) throw new Error("Missing first manager launch");
+  await earlier.shutdown();
+  writeFileSync(join(f.startupRoot, "runtime-config.json"), JSON.stringify({ ...saved, managerPid: 1, managerInstance: randomUUID() }), { mode: 0o600 });
+  const authorized: boolean[] = [];
+  const resumed = boot(async (config, options) => { authorized.push(options?.allowManagerRebind === true); return { ...config, socketPath: f.socketPath }; });
+  await resumed.start();
+  expect(authorized).toEqual([]);
+  const admissions: number = f.admissions.length;
+  const blocked: ClaudeHookReply = await resumed.hook(ups("hello", "p2"));
+  expect(blocked).toMatchObject({ decision: "block" });
+  expect(String(blocked.reason)).toContain("/startup-retry");
+  await resumed.ledger({ kind: "end", marker: "turn_duration" });
+  const retried: ClaudeHookReply = await resumed.hook(ups("/startup-retry", "p3"));
+  expect(retried).toMatchObject({ decision: "block" });
+  expect(String(retried.reason)).toContain("reconnected");
+  expect(authorized).toEqual([true]);
+  expect(f.admissions).toHaveLength(admissions + 1);
+  expect(f.admissions.at(-1)).toMatchObject({ nativeSession: sessionId, paneId: "p1", pid: process.pid });
+  await resumed.ledger({ kind: "human", id: "row-retry", promptId: "p3", text: "/startup-retry", images: [] });
+  expect(f.commands.filter((command) => JSON.stringify(command).includes("/startup-retry"))).toHaveLength(0);
 });
 
 test("the JSON Schema builder emits strict objects and anyOf unions", () => {

@@ -9,8 +9,8 @@ afterEach(() => { for (const root of roots.splice(0)) rmSync(root, { recursive: 
 const base = {
   name: "alpha", skillsHome: "/h", startupRoot: "/h/startup/alpha", stateDirectory: "/h/startup/alpha", boundRoot: "/repo", skillsRoot: "/skills",
   socketPath: "/h/startup/alpha/runtime.sock", profile: "old", managerSession: "m", managerFile: "/sessions/m.jsonl",
-  managerPaneId: "w1:p1", managerCredential: "secret", herdrSession: "s", workspaceId: "w1", herdrBinary: "herdr",
-  herdrIntegration: "/i.ts", ownerGeneration: 1,
+  managerPaneId: "p1", managerCredential: "secret", terminal: "fake", managerPid: 4242,
+  managerInstance: "4b0e3f4e-7a52-4c55-9d1b-2f0f6a8e9c11", ownerGeneration: 1,
   policy: { tickMs: 1000, paCadenceMs: 60000, progressDeadlineMs: 300000, connectionDeadlineMs: 30000, executionLimit: 6 },
 };
 function fixture(config: Record<string, unknown>) {
@@ -55,7 +55,7 @@ test("a legacy runtime-config without binding.json is skipped by list and refuse
   const directory = join(f.home, "startup", "oldshape");
   mkdirSync(directory);
   const badPath = join(directory, "runtime-config.json");
-  const legacyConfig = { name: "oldshape", home: "/h", stateDirectory: "/h/startup/oldshape", boundRoot: "/repo", skillsRoot: "/skills", socketPath: "/h/startup/oldshape/runtime.sock", profile: "old", managerSession: "m", managerFile: "/sessions/m.jsonl", managerPaneId: "w1:p1", managerCredential: "secret", herdrSession: "s", workspaceId: "w1", herdrBinary: "herdr", herdrIntegration: "/i.ts", ownerGeneration: 1, policy: { tickMs: 1000, paCadenceMs: 60000, progressDeadlineMs: 300000, connectionDeadlineMs: 30000, executionLimit: 6 } };
+  const legacyConfig = { name: "oldshape", home: "/h", stateDirectory: "/h/startup/oldshape", boundRoot: "/repo", skillsRoot: "/skills", socketPath: "/h/startup/oldshape/runtime.sock", profile: "old", managerSession: "m", managerFile: "/sessions/m.jsonl", managerPaneId: "p1", managerCredential: "secret", ownerGeneration: 1, policy: { tickMs: 1000, paCadenceMs: 60000, progressDeadlineMs: 300000, connectionDeadlineMs: 30000, executionLimit: 6 } };
   writeFileSync(badPath, JSON.stringify(legacyConfig), { mode: 0o600 });
   expect(listStartups(f.home)).toEqual([{ name: "alpha", harness: "omp", profile: "old" }]);
   let message = "";
@@ -68,6 +68,26 @@ test("a legacy runtime-config without binding.json is skipped by list and refuse
   }
   expect(message).toContain("oldshape");
   expect(message).toContain(badPath);
+  expect(message).not.toContain("secret");
+});
+
+test("a Startup saved by an older runtime is skipped by list and refused by get with a reboot instruction", () => {
+  const f = fixture(base);
+  const directory = join(f.home, "startup", "older");
+  mkdirSync(directory);
+  const { terminal: _terminal, managerPid: _pid, managerInstance: _instance, ...older } = base;
+  const olderPath = join(directory, "runtime-config.json");
+  writeFileSync(olderPath, JSON.stringify({ ...older, name: "older" }), { mode: 0o600 });
+  expect(listStartups(f.home)).toEqual([{ name: "alpha", harness: "omp", profile: "old" }]);
+  let message = "";
+  try {
+    readStartupConfig({ home: f.home, name: "older", key: null });
+  } catch (error: unknown) {
+    expect(error).toBeInstanceOf(StartupConfigError);
+    message = error instanceof Error ? error.message : String(error);
+  }
+  expect(message).toContain("This Startup root was saved by an older runtime. Boot a new Startup root.");
+  expect(message).toContain(olderPath);
   expect(message).not.toContain("secret");
 });
 

@@ -3,7 +3,7 @@ import { chmodSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, realpathSyn
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { StartupBootError } from "../src/boot";
-import { claudeEmployeeArgs, claudeIntegrationPath, claudeManagerArgs, claudeMcpConfig, claudeSettings, requireClaudeTrust, writeClaudeFiles } from "../src/claude-launch";
+import { claudeEmployeeArgs, claudeManagerArgs, claudeMcpConfig, claudeSettings, requireClaudeTrust, writeClaudeFiles } from "../src/claude-launch";
 
 const roots: string[] = [];
 afterEach(() => {
@@ -46,7 +46,7 @@ test("employee and manager argv are exact and fit the canonical line limit", () 
   const files = { settingsFile: "/Users/someone/.config/jp-skills/startup/claude/settings.json", mcpFile: "/Users/someone/.config/jp-skills/startup/claude/mcp.json" };
   const employee = claudeEmployeeArgs({ sessionId, promptFile: `${state}/launches/${sessionId}.prompt.md`, ...files, name: "s-0f8fad5bd9cb469fa16570867728", model: null, effort: null });
   expect(employee).toEqual(["--session-id", sessionId, "--append-system-prompt-file", `${state}/launches/${sessionId}.prompt.md`, "--settings", files.settingsFile, "--mcp-config", files.mcpFile, "-n", "s-0f8fad5bd9cb469fa16570867728"]);
-  expect(Buffer.byteLength(["herdr", "--session", "default", "agent", "start", "s-0f8fad5bd9cb469fa16570867728", "--kind", "claude", "--pane", "w1:p12", "--", ...employee].join(" "))).toBeLessThanOrEqual(900);
+  expect(Buffer.byteLength(["spawn", "--key", "s-0f8fad5bd9cb469fa16570867728", "--cwd", state, "--label", "s-0f8fad5bd9cb469fa16570867728", "--near", "p12", "--terminal", "fake", "--", "claude", ...employee].join(" "))).toBeLessThanOrEqual(900);
   const promptFile = "/Users/someone/.config/jp-skills/startup/claude/manager.prompt.md";
   expect(claudeManagerArgs({ model: null, effort: null, session: { kind: "new", id: sessionId }, promptFile, ...files })).toEqual(["--session-id", sessionId, "--append-system-prompt-file", promptFile, "--settings", files.settingsFile, "--mcp-config", files.mcpFile, "-n", "startup-manager"]);
   expect(claudeManagerArgs({ model: null, effort: null, session: { kind: "resume", id: sessionId }, promptFile, ...files })).toEqual(["--resume", sessionId, "--append-system-prompt-file", promptFile, "--settings", files.settingsFile, "--mcp-config", files.mcpFile, "-n", "startup-manager"]);
@@ -87,38 +87,6 @@ test("shared Claude files refuse symlinked and group-readable owners", () => {
   symlinkSync(join(redirected, "elsewhere"), join(redirected, "startup", "claude"));
   expect(() => writeClaudeFiles({ startupRoot: redirected, skillsRoot, bun })).toThrow(StartupBootError);
   expect(lstatSync(join(redirected, "startup", "claude")).isSymbolicLink()).toBe(true);
-});
-
-function integrationFixture(header: string, registered: boolean): Readonly<{ environment: Readonly<Record<string, string>>; hook: string }> {
-  const directory = temporary();
-  mkdirSync(join(directory, "hooks"));
-  const hook = join(directory, "hooks", "herdr-agent-state.sh");
-  writeFileSync(hook, `#!/bin/sh\n${header}\nset -eu\n`);
-  chmodSync(hook, 0o600);
-  const command = registered ? `bash '${hook}' session` : "bash '/elsewhere/other.sh' session";
-  writeFileSync(join(directory, "settings.json"), JSON.stringify({ hooks: { SessionStart: [{ matcher: "^(startup|resume|clear|compact|fork)$", hooks: [{ type: "command", command, timeout: 10 }] }] } }));
-  chmodSync(join(directory, "settings.json"), 0o600);
-  return { environment: { CLAUDE_CONFIG_DIR: directory }, hook };
-}
-test("Claude Herdr integration requires its managed headers and SessionStart registration", () => {
-  const valid = integrationFixture("# HERDR_INTEGRATION_ID=claude\n# HERDR_INTEGRATION_VERSION=11", true);
-  expect(claudeIntegrationPath(valid.environment)).toBe(valid.hook);
-});
-test("Claude Herdr integration reports malformed Claude settings JSON as a boot error", () => {
-  const f = integrationFixture("# HERDR_INTEGRATION_ID=claude\n# HERDR_INTEGRATION_VERSION=11", true);
-  writeFileSync(join(f.environment.CLAUDE_CONFIG_DIR ?? "", "settings.json"), "{");
-  expect(() => claudeIntegrationPath(f.environment)).toThrow(StartupBootError);
-  expect(() => claudeIntegrationPath(f.environment)).toThrow("Claude settings are not valid JSON");
-});
-test.each([
-  ["missing file", "", true, true],
-  ["wrong integration id", "# HERDR_INTEGRATION_ID=omp\n# HERDR_INTEGRATION_VERSION=11", true, false],
-  ["missing version", "# HERDR_INTEGRATION_ID=claude", true, false],
-  ["not registered", "# HERDR_INTEGRATION_ID=claude\n# HERDR_INTEGRATION_VERSION=11", false, false],
-])("Claude Herdr integration rejects %s", (_label, header, registered, missing) => {
-  const f = integrationFixture(header, registered);
-  if (missing) rmSync(f.hook);
-  expect(() => claudeIntegrationPath(f.environment)).toThrow(StartupBootError);
 });
 
 function trustFixture(projects: Readonly<Record<string, Readonly<{ hasTrustDialogAccepted: boolean }>>>): Readonly<{ startupRoot: string; claudeJson: string }> {

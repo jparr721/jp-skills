@@ -16,7 +16,7 @@ const admissionSchema = z.strictObject({
   nativeSession: z.string().min(1),
   agentSessionId: z.string().min(1).optional(),
   paneId: z.string().min(1),
-  pid: z.number().int().positive().safe().optional(),
+  pid: z.number().int().positive().safe(),
   source: sourceSchema,
 });
 const connectionSchema = z.strictObject({ connection: z.string().min(1), lifecycleSequence: z.number().int().nonnegative().safe().optional() });
@@ -25,10 +25,10 @@ const contextSchema = z.object({ messages: z.array(z.unknown()) });
 const toolSchema = z.object({ toolName: z.string(), input: z.unknown() });
 
 export type EmployeePoll = z.infer<typeof pollSchema>;
-export type NativeRootSample = Readonly<{ backend: "tern"; paneId: string; pid: number; sessionId: string; phase: "working" | "idle"; pendingMessages: boolean }>;
+export type NativeRootSample = Readonly<{ paneId: string; pid: number; sessionId: string; phase: "working" | "idle"; pendingMessages: boolean }>;
 export type EmployeeClient = Readonly<{
   request: (command: Json) => Promise<Json>;
-  poll: (settingsReport?: OmpSessionSettingsReport, nativeRoot?: NativeRootSample) => Promise<EmployeePoll>;
+  poll: (nativeRoot: NativeRootSample, settingsReport?: OmpSessionSettingsReport) => Promise<EmployeePoll>;
   close: () => void;
   disconnect: () => Promise<void>;
   settlementBlock: () => string | null;
@@ -111,7 +111,7 @@ export async function connectEmployee(input: Readonly<{
   nativeSession: string;
   agentSessionId?: string;
   paneId: string;
-  pid?: number;
+  pid: number;
   source: Source;
 }>): Promise<EmployeeClient> {
   const admitted = admissionSchema.parse(input);
@@ -190,7 +190,7 @@ export async function connectEmployee(input: Readonly<{
     const receipt = await new Promise<z.infer<typeof connectionSchema>>((resolve, reject) => {
       const timeout = setTimeout(() => { reject(new EmployeeClientError("Admission channel timed out")); socket.close(); }, 10000);
       socket.onopen = (): void => { socket.send(JSON.stringify({ credential: admitted.credential, nativeSession: admitted.nativeSession,
-        ...(admitted.agentSessionId === undefined ? {} : { agentSessionId: admitted.agentSessionId }), ...(admitted.pid === undefined ? {} : { pid: admitted.pid }), paneId: admitted.paneId, source: admitted.source })); };
+        ...(admitted.agentSessionId === undefined ? {} : { agentSessionId: admitted.agentSessionId }), pid: admitted.pid, paneId: admitted.paneId, source: admitted.source })); };
       socket.onmessage = (event): void => {
         clearTimeout(timeout);
         try {
@@ -267,51 +267,42 @@ export async function connectEmployee(input: Readonly<{
     },
     isClosed: () => closed,
     settlementBlock: () => settlementBlocked?.message ?? commandBlocked?.message ?? null,
-    async poll(settingsReport?: OmpSessionSettingsReport, nativeRoot?: NativeRootSample): Promise<EmployeePoll> {
+    async poll(nativeRoot: NativeRootSample, settingsReport?: OmpSessionSettingsReport): Promise<EmployeePoll> {
       const unchanged = settingsReport !== undefined && previousReport !== undefined && settingsReport.nativeSession === previousReport.nativeSession && settingsReport.agentSessionId === previousReport.agentSessionId && (
         settingsReport.status === "unavailable" && previousReport.status === "unavailable" && settingsReport.reason === previousReport.reason ||
         settingsReport.status === "available" && previousReport.status === "available" && settingsReport.availableModels === previousReport.availableModels && settingsReport.availableEfforts === previousReport.availableEfforts && encode(settingsReport.model) === encode(previousReport.model) && settingsReport.configuredEffort === previousReport.configuredEffort && settingsReport.effectiveEffort === previousReport.effectiveEffort);
       const report: Json | null = settingsReport === undefined || unchanged ? null : jsonSchema.parse(ompSessionSettingsReportSchema.parse(settingsReport));
-      if (nativeRoot !== undefined) {
-        if (admitted.pid === undefined || nativeRoot.pid !== admitted.pid || nativeRoot.paneId !== admitted.paneId ||
-          (admitted.agentSessionId !== undefined && nativeRoot.sessionId !== admitted.agentSessionId) ||
-          (previousNativeRoot !== undefined && nativeRoot.sessionId !== previousNativeRoot.sessionId))
-          throw new EmployeeClientError("Native lifecycle identity differs from authenticated admission");
-      } else if (admitted.pid !== undefined) throw new EmployeeClientError("Tern poll requires a native lifecycle sample");
-      const send = async (sample: typeof pendingNativeRoot, includeReport: boolean): Promise<Json> => {
-        const body = sample !== undefined
-          ? await exchange("POST", "/poll", { ...(includeReport && report !== null ? { sequence: ++sampleSequence, report } : {}), nativeRoot: { ...sample.sample, sequence: sample.sequence } })
-          : report === null ? await exchange("GET", "/poll", null) : await exchange("POST", "/poll", { sequence: ++sampleSequence, report });
+      if (nativeRoot.pid !== admitted.pid || nativeRoot.paneId !== admitted.paneId ||
+        (admitted.agentSessionId !== undefined && nativeRoot.sessionId !== admitted.agentSessionId) ||
+        (previousNativeRoot !== undefined && nativeRoot.sessionId !== previousNativeRoot.sessionId))
+        throw new EmployeeClientError("Native lifecycle identity differs from authenticated admission");
+      const send = async (sample: Readonly<{ sample: NativeRootSample; sequence: number }>, includeReport: boolean): Promise<Json> => {
+        const body = await exchange("POST", "/poll", { ...(includeReport && report !== null ? { sequence: ++sampleSequence, report } : {}), nativeRoot: { ...sample.sample, sequence: sample.sequence } });
         const parsed = pollSchema.safeParse(body);
         if (!parsed.success)
-          throw new EmployeeClientError(`Startup GET /poll HTTP 200 returned an invalid employee projection: ${redact(parsed.error.message)}`);
-        if (sample !== undefined) {
-          previousNativeRoot = sample.sample;
-          pendingNativeRoot = undefined;
-        }
+          throw new EmployeeClientError(`Startup POST /poll HTTP 200 returned an invalid employee projection: ${redact(parsed.error.message)}`);
+        previousNativeRoot = sample.sample;
+        pendingNativeRoot = undefined;
         return body;
       };
       let body: Json | undefined;
-      if (nativeRoot === undefined) body = await send(undefined, true);
-      else {
-        if (pendingNativeRoot !== undefined) {
-          const same = encode(pendingNativeRoot.sample) === encode(nativeRoot);
-          const acknowledged = await send(pendingNativeRoot, same);
-          if (same) body = acknowledged;
+      if (pendingNativeRoot !== undefined) {
+        const same = encode(pendingNativeRoot.sample) === encode(nativeRoot);
+        const acknowledged = await send(pendingNativeRoot, same);
+        if (same) body = acknowledged;
+      }
+      if (body === undefined) {
+        if (previousNativeRoot === undefined || encode(previousNativeRoot) !== encode(nativeRoot)) {
+          lifecycleSequence += 1;
+          if (!Number.isSafeInteger(lifecycleSequence)) throw new EmployeeClientError("Native lifecycle sequence exhausted");
         }
-        if (body === undefined) {
-          if (previousNativeRoot === undefined || encode(previousNativeRoot) !== encode(nativeRoot)) {
-            lifecycleSequence += 1;
-            if (!Number.isSafeInteger(lifecycleSequence)) throw new EmployeeClientError("Native lifecycle sequence exhausted");
-          }
-          pendingNativeRoot = { sample: nativeRoot, sequence: lifecycleSequence };
-          body = await send(pendingNativeRoot, true);
-        }
+        pendingNativeRoot = { sample: nativeRoot, sequence: lifecycleSequence };
+        body = await send(pendingNativeRoot, true);
       }
       previousReport = settingsReport;
       const parsed = pollSchema.safeParse(body);
       if (!parsed.success)
-        throw new EmployeeClientError(`Startup GET /poll HTTP 200 returned an invalid employee projection: ${redact(parsed.error.message)}`);
+        throw new EmployeeClientError(`Startup POST /poll HTTP 200 returned an invalid employee projection: ${redact(parsed.error.message)}`);
       const nextClaimState: string | null = /^STARTUP_CLAIMS=(.+)$/m.exec(parsed.data.projection)?.[1] ?? null;
       if (nextClaimState !== null && claimState !== null && nextClaimState !== claimState) { rejectedSettlements.clear(); settlementBlocked = null; rejectedCommands.clear(); commandBlocked = null; }
       claimState = nextClaimState;
@@ -342,7 +333,7 @@ export function installEmployeeBridge(host: EmployeeBridgeHost, input: Readonly<
   intervalMs: number;
   instructions: string;
   settingsReport?: () => OmpSessionSettingsReport;
-  tern?: Readonly<{ paneId: string; nativeSession: string }>;
+  lifecycle: Readonly<{ paneId: string; file: string }>;
   lastAssistant?: unknown;
 }>): Readonly<{ poll: () => Promise<void>; close: () => void }> {
   z.number().int().positive().parse(input.intervalMs);
@@ -373,8 +364,8 @@ export function installEmployeeBridge(host: EmployeeBridgeHost, input: Readonly<
   let nativeTurnActive = false;
   let turnBlocked: string | null = null;
   const rootFile = input.ctx.sessionManager.getSessionFile();
-  if (input.tern !== undefined && input.tern.nativeSession !== rootFile)
-    throw new EmployeeClientError("Tern lifecycle root does not match the admitted native transcript");
+  if (input.lifecycle.file !== rootFile)
+    throw new EmployeeClientError("Lifecycle root does not match the admitted native transcript");
   function isRoot(ctx: NativeContext): boolean {
     return ctx.agent.kind === "main" && ctx.agent.id === rootId && ctx.sessionManager.getSessionFile() === rootFile &&
       ctx.sessionManager.getSessionId() === rootSession;
@@ -389,11 +380,11 @@ export function installEmployeeBridge(host: EmployeeBridgeHost, input: Readonly<
   async function refresh(): Promise<void> {
     try {
       if (!isRoot(input.ctx)) { close(); throw new EmployeeClientError("Native session changed before heartbeat"); }
-      const hasPending = input.tern === undefined ? false : nativePending();
-      const next: EmployeePoll = await input.client.poll(input.settingsReport?.(), input.tern === undefined ? undefined : {
-        backend: "tern", paneId: input.tern.paneId, pid: process.pid, sessionId: rootSession,
+      const hasPending = nativePending();
+      const next: EmployeePoll = await input.client.poll({
+        paneId: input.lifecycle.paneId, pid: process.pid, sessionId: rootSession,
         phase: !nativeTurnActive && nativeIdle() && !hasPending ? "idle" : "working", pendingMessages: hasPending,
-      });
+      }, input.settingsReport?.());
       if (!isRoot(input.ctx)) { close(); throw new EmployeeClientError("Native session changed during heartbeat"); }
       if (turnHeld && nativeIdle() && !nativePending()) releasePending = true;
       if (releasePending) { await input.client.request({ kind: "end_turn" }); releasePending = false; turnHeld = false; }
@@ -539,7 +530,7 @@ export function installEmployeeBridge(host: EmployeeBridgeHost, input: Readonly<
         throw error;
       }
     }
-    if (input.tern !== undefined) await poll();
+    await poll();
   });
   host.on("session_stop", async (_event, ctx) => {
     if (closed || !isRoot(ctx)) return;

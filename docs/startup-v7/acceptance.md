@@ -21,7 +21,7 @@ The live snapshots and source hashes below retain the original 7.0.0 run; they a
 | Live Herdr/OMP acceptance | 18 computed checks passed; actual provider calls, no fixture provider |
 | Diff whitespace and added text ASCII checks | Passed |
 
-[Live machine-readable evidence](live-acceptance.json) records source hashes, actual Herdr session locators, immutable team membership, selected canonical snapshots, fault timings and computed checks. [Screenshot deck](../slides/startup-v7-live-2026-10-15.html) contains browser captures of a labeled read-only evidence viewer. Native Herdr TUI capture was unavailable; these are not presented as native TUI screenshots. [Native guard evidence](../../extensions/startup/probes/v7-native-guards.json) separately proves native enforcement with an offline provider and a guard-removal negative control.
+[Live machine-readable evidence](live-acceptance.json) records source hashes, actual Herdr session locators, immutable team membership, selected canonical snapshots, fault timings and computed checks. [Screenshot deck](../slides/startup-v7-live-2026-10-15.html) contains browser captures of a labeled read-only evidence viewer. Native Herdr TUI capture was unavailable; these are not presented as native TUI screenshots. Native guard evidence, the file `extensions/startup/probes/v7-native-guards.json` at commit `8c8ff75` (later removed from the tree), separately proves native enforcement with an offline provider and a guard-removal negative control.
 
 ## Live hierarchy and progress
 

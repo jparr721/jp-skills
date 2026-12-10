@@ -12,28 +12,25 @@ import { ompModelArgs } from "./model-roles";
 import { loadProfile, ompSettingsArgs, profileText, verifyProfile, type Profile } from "./profiles";
 import { hostAssociationQuerySchema, type HostAssociationPage, effectiveRoleSettingsSchema, coordinatorPollSchema, nativeRootSchema, ompSessionSettingsReportSchema, runtimeCapabilitySchema, runtimeHarnessSchema, runtimePolicySchema, type NativeRoot, type SavedRoleSettings, type EffectiveRoleSettings, type OmpSessionSettingsReport, type RuntimeBinding, type RuntimeCapability, type RuntimePolicy } from "./runtime-contracts";
 import type { StartupStore } from "./store";
-import type { HerdrObservation, HerdrRuntime } from "./herdr-runtime";
-import type { TernRuntime } from "./tern-runtime";
+import type { PaneRef, TerminalRuntime } from "./terminal-runtime";
 import { readPreparedManagerSettings } from "./v7-launch";
-import { claudeEmployeeArgs, claudeIntegrationPath, requireClaudeTrust, writeClaudeFiles } from "./claude-launch";
+import { claudeEmployeeArgs, requireClaudeTrust, writeClaudeFiles } from "./claude-launch";
 import { startWorkflowBridge, type WorkflowBridge } from "./workflow-bridge";
-import { createWorkflowBridgeLauncher, WorkflowLaunchUncertainError } from "./workflow-bridge-launch";
+import { createWorkflowBridgeLauncher, WorkflowLaunchFailedError, WorkflowLaunchUncertainError } from "./workflow-bridge-launch";
 import { migrateLegacyStartup, transferCancelledLegacyItem } from "./legacy-migration";
 import { requestLegacyHandover } from "./legacy-handover";
 import { scanWorktreeWriters } from "./worktree-writers";
 import { inspectRepository } from "./repository-identity";
 import { OmpReviewRejectedError, OmpRpcStartupError, startOwnedOmpRpc, type ExpectedReview } from "./omp-rpc-supervisor";
 
-type CommonCoordinatorConfig = Readonly<{
+export type OmpCoordinatorConfig = Readonly<{
   name: string; stateDirectory: string; startupRoot: string; skillsHome: string; boundRoot: string; skillsRoot: string;
-  socketPath: string; profile: string;
-  managerSession: string; managerFile: string; managerPaneId: string;
+  socketPath: string; profile: string; terminal: string;
+  managerSession: string; managerFile: string; managerPaneId: string; managerPid: number;
   managerCredential: string; policy: RuntimePolicy;
 }>;
-export type OmpCoordinatorConfig = CommonCoordinatorConfig & Readonly<{ herdrIntegration: string; herdrSession: string }>;
-export type ClaudeCoordinatorConfig = (OmpCoordinatorConfig | TernCoordinatorConfig) & Readonly<{ harness: "claude" }>;
-export type TernCoordinatorConfig = CommonCoordinatorConfig & Readonly<{ backend: "tern"; ternSession: string; ternBinary: string; ternSocket: string; ternWindow: string; managerPid: number }>;
-export type CoordinatorConfig = OmpCoordinatorConfig | TernCoordinatorConfig | ClaudeCoordinatorConfig;
+export type ClaudeCoordinatorConfig = OmpCoordinatorConfig & Readonly<{ harness: "claude" }>;
+export type CoordinatorConfig = OmpCoordinatorConfig | ClaudeCoordinatorConfig;
 export function isClaudeConfig(config: CoordinatorConfig): config is ClaudeCoordinatorConfig {
   return "harness" in config && config.harness === "claude";
 }
@@ -79,10 +76,10 @@ const commandSchema = z.union([
   z.strictObject({ kind: z.literal("retire"), employeeIds: z.array(idSchema).min(1), evidence: jsonSchema }),
   z.strictObject({ kind: z.literal("block"), key: idSchema, evidence: jsonSchema }),
 ]);
-const admissionSchema = z.strictObject({ credential: idSchema, nativeSession: idSchema, agentSessionId: idSchema.optional(), paneId: idSchema, pid: z.number().int().positive().safe().optional(), source: sourceSchema });
+const admissionSchema = z.strictObject({ credential: idSchema, nativeSession: idSchema, agentSessionId: idSchema.optional(), paneId: idSchema, pid: z.number().int().positive().safe(), source: sourceSchema });
 const launchFailureSchema = z.strictObject({ credential: idSchema, error: z.string().min(1).max(8192) });
 type Poll = Readonly<{ toolBlockReason: string | null; projection: string; pendingMessageIds: readonly string[]; waitReason: string | null }>;
-type SupervisionFailure = Readonly<{ component: "herdr" | "tern" | "observation" | "queue"; employeeId: string | null; error: string }>;
+type SupervisionFailure = Readonly<{ component: "terminal" | "observation" | "queue"; employeeId: string | null; error: string }>;
 type CoordinatorHealth = Readonly<{
   status: "starting" | "running" | "degraded";
   readyForAdmission: boolean;
@@ -93,7 +90,7 @@ export type Coordinator = Readonly<{
   start: () => Promise<void>;
   shutdown: () => Promise<void>;
   health: () => CoordinatorHealth;
-  admit: (input: Readonly<{ credential: string; nativeSession: string; agentSessionId?: string; paneId: string; pid?: number; source: Source }>, signal?: AbortSignal) => Promise<{ connection: string; lifecycleSequence?: number }>;
+  admit: (input: Readonly<{ credential: string; nativeSession: string; agentSessionId?: string; paneId: string; pid: number; source: Source }>, signal?: AbortSignal) => Promise<{ connection: string; lifecycleSequence: number }>;
   revoke: (connection: string) => void;
   launchFailure: (input: z.infer<typeof launchFailureSchema>) => void;
   command: (connection: string, command: Json) => Promise<Json>;
@@ -113,12 +110,9 @@ class AdmissionRevokedError extends StoreFenceError {}
 function digest(value: string): string { return createHash("sha256").update(value).digest("hex"); }
 function json(value: unknown): Json { return jsonSchema.parse(JSON.parse(JSON.stringify(value))); }
 
-export function openCoordinator(input: Readonly<{ store: StartupStore; config: CoordinatorConfig; now: () => number; managerRpc?: typeof startOwnedOmpRpc; writerScan?: typeof scanWorktreeWriters } & ({ herdr: HerdrRuntime; tern?: never } | { tern: TernRuntime; herdr?: never })>): Coordinator {
-  const { store, config, now } = input;
-  const herdr = input.herdr;
-  const tern = input.tern;
-  if (("backend" in config) !== (tern !== undefined)) throw new StartupBootError("Runtime backend does not match coordinator configuration");
-  if (tern !== undefined && isClaudeConfig(config)) throw new StartupBootError("Tern requires the native OMP lifecycle bridge");
+export function openCoordinator(input: Readonly<{ store: StartupStore; config: CoordinatorConfig; now: () => number; terminal: TerminalRuntime; managerRpc?: typeof startOwnedOmpRpc; writerScan?: typeof scanWorktreeWriters }>): Coordinator {
+  const { store, config, now, terminal } = input;
+  if (terminal.terminal !== config.terminal) throw new StartupBootError("Terminal runtime does not match coordinator configuration");
   const root: string = ensureStartupRoot(config.startupRoot);
   if (root !== config.startupRoot || config.stateDirectory !== root)
     throw new StartupBootError("Coordinator requires the canonical Startup root");
@@ -127,7 +121,7 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
   const managerHarness: "omp" | "claude" = claude === null ? "omp" : "claude";
   let claudeFiles: ReturnType<typeof writeClaudeFiles> | null = null;
   const policy = runtimePolicySchema.parse(config.policy);
-  const connections = new Map<string, Readonly<{ employeeId: string; generation: number; epoch: number; launchId: string; nativeSession: string; connectionEpoch: string; agentSessionId: string | null; pid: number | null; paneId: string }>>();
+  const connections = new Map<string, Readonly<{ employeeId: string; generation: number; epoch: number; launchId: string; nativeSession: string; connectionEpoch: string; agentSessionId: string; pid: number; paneId: string }>>();
   const workflowBridges = new Map<string, Set<WorkflowBridge>>();
   const managerProcesses = new Map<string, Awaited<ReturnType<typeof startOwnedOmpRpc>>>();
   const managerExits = new Set<Promise<unknown>>();
@@ -208,7 +202,7 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
     const harness = runtimeHarnessSchema.parse(current.settings.requested.harness);
     const path = join(launchDirectory, `${current.launchId}.json`);
     assertStartupPath(root, path, "file");
-    const manifest = encode({ socketPath: config.socketPath, credential, source: current.source, employeeId: current.employeeId, generation: current.generation, profile: config.profile, harness, skillsHome: config.skillsHome, startupRoot: config.startupRoot, skillsRoot: config.skillsRoot, ...(tern === undefined ? {} : { backend: "tern" }) });
+    const manifest = encode({ socketPath: config.socketPath, credential, source: current.source, employeeId: current.employeeId, generation: current.generation, profile: config.profile, harness, skillsHome: config.skillsHome, startupRoot: config.startupRoot, skillsRoot: config.skillsRoot });
     if (existsSync(path)) {
       if (lstatSync(path).isSymbolicLink() || readFileSync(path, "utf8") !== manifest)
         throw new StoreConflictError("Launch manifest ownership conflicts with its reserved generation");
@@ -226,10 +220,8 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
     return claudeFiles;
   }
   function assertLaunchReadiness(settings: SavedRoleSettings): void {
-    if (tern !== undefined && settings.requested.harness !== "omp") throw new StoreAuthorityError("Tern requires the native OMP lifecycle bridge");
     if (settings.requested.harness !== "claude") return;
     requireClaudeTrust({ startupRoot: config.startupRoot, boundRoot: config.boundRoot, claudeJson: join(config.startupRoot, ".claude.json") });
-    claudeIntegrationPath({ CLAUDE_CONFIG_DIR: config.startupRoot });
   }
   function prepare(id: string, credential: string): RuntimeBinding {
     const current = employee(id);
@@ -247,7 +239,7 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
     const selected = store.roleSettings(current.role);
     const frozen = current.role === "manager" ? readPreparedManagerSettings(store.scope) : null;
     if (current.role === "manager" && frozen === null && (selected.revision !== 0 || selected.requested.model.value !== null || selected.requested.effort.value !== null)) throw new StoreConflictError("Manager settings require prepareManagerLaunch before a genuinely new native process; existing sessions cannot adopt saved settings");
-    const prepared: RuntimeBinding = { employeeId: id, generation, launchId: randomUUID(), credentialDigest: digest(credential), source, settings: frozen ?? selected, paneId: null, terminalId: null, tabId: null, nativeSession: null, state: "prepared", error: null, lastSeen: now(), lastPoll: 0, lastProgress: now(), turnActive: false, stateSequence: null, observedState: null };
+    const prepared: RuntimeBinding = { employeeId: id, generation, launchId: randomUUID(), credentialDigest: digest(credential), source, settings: frozen ?? selected, terminal: null, paneId: null, nativeSession: null, state: "prepared", error: null, lastSeen: now(), lastPoll: 0, lastProgress: now(), turnActive: false, stateSequence: null, observedState: null };
     launchFiles(prepared, credential);
     return store.prepareRuntime(prepared);
   }
@@ -269,12 +261,11 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
   }
   async function verifiedActor(connection: string): Promise<Readonly<{ binding: Binding; employee: Employee; runtime: RuntimeBinding }>> {
     const current = actor(connection);
-    if (tern === undefined) return current;
     const admitted = connections.get(connection);
-    if (!admitted || admitted.pid === null || current.runtime.paneId !== admitted.paneId ||
-        !await tern.ownsProcess({ blockId: admitted.paneId, pid: admitted.pid })) {
+    if (!admitted || current.runtime.paneId !== admitted.paneId ||
+        !await terminal.ownsProcess({ paneId: admitted.paneId, pid: admitted.pid })) {
       revoke(connection);
-      throw new AdmissionRevokedError("Tern native process is no longer owned by its reserved pane");
+      throw new AdmissionRevokedError("Native process is no longer owned by its reserved pane");
     }
     return actor(connection);
   }
@@ -317,42 +308,19 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
     const team = store.getTeam(current.assignment);
     return team && !["ready", "active", "waiting"].includes(team.state) ? `Assigned crew is ${team.state}; complete admission or manager reconciliation is required` : null;
   }
-  async function launch(id: string, location: Readonly<{ tabId: string; paneId: string }>): Promise<void> {
-    const saved = runtime(id);
-    if (tern !== undefined && saved.paneId === location.paneId && (saved.state === "starting" || saved.state === "ready")) return;
-    if (saved.state !== "starting" || saved.paneId !== location.paneId) throw new StoreConflictError("Launch requires the recorded pane allocation intent");
-    assertLaunchReadiness(saved.settings);
-    const harness = saved.settings.requested.harness;
-    const current = store.updateRuntime({ ...saved, tabId: location.tabId, paneId: location.paneId, state: "starting", ...(harness === "claude" ? { nativeSession: saved.launchId } : {}) });
-    const bootstrap = launchArtifact(current);
-    const name = `s-${current.launchId.replaceAll("-", "").slice(0, 28)}`;
-    try {
-      const selected = current.settings.requested;
-      const args = harness === "omp"
-        ? ["--no-extensions", "--extension", ("herdrIntegration" in config ? config.herdrIntegration : ""), "--extension", bootstrap, "--cwd", config.boundRoot, ...(selected.model.value === null && selected.role !== "pa" ? ompModelArgs(selected.role) : []), ...ompSettingsArgs(current.settings)]
-        : (() => {
-          const files = claudeRuntimeFiles();
-          return claudeEmployeeArgs({ sessionId: current.launchId, promptFile: bootstrap, settingsFile: files.settingsFile, mcpFile: files.mcpFile, name, model: selected.model.value, effort: selected.effort.value });
-        })();
-      await herdr!.launch({ harness, paneId: location.paneId, name, args });
-      const latest = runtime(id);
-      if (latest.state === "uncertain" && latest.error !== null) throw new StoreConflictError(`Startup employee boot failed: ${latest.error}`);
-    } catch (error: unknown) {
-      const latest = runtime(id);
-      if (latest.state !== "ready") store.updateRuntime({ ...latest, state: "uncertain", error: error instanceof Error ? error.message : String(error) });
-      store.runtimeAlert({ id: `launch-uncertain-${current.launchId}`, correlation: current.launchId, payload: { kind: "launch-uncertain", employeeId: id, error: error instanceof Error ? error.message : String(error) } });
-      throw error;
-    }
-  }
-  async function allocate(id: string, effect: () => Promise<Readonly<{ tabId: string; paneId: string }>>): Promise<Readonly<{ tabId: string; paneId: string }>> {
+  async function launch(id: string, label: string, near: string | null): Promise<PaneRef> {
     const saved = runtime(id);
     if (saved.state !== "prepared") throw new StoreAuthorityError("Existing launch requires identity reconciliation; never blindly create another pane");
     assertLaunchReadiness(saved.settings);
+    const argv = employeeArgv(saved);
+    const env = paneEnvironment(saved);
+    let location: PaneRef;
     try {
-      return await store.dispatchRuntimeAllocation(saved, async () => {
-        const location = await effect();
-        store.updateRuntime({ ...runtime(id), ...location });
-        return location;
+      location = await store.dispatchRuntimeAllocation(saved, async () => {
+        if (saved.settings.requested.harness === "claude") store.updateRuntime({ ...runtime(id), nativeSession: saved.launchId });
+        const created = await terminal.spawn({ key: saved.launchId, argv, cwd: config.boundRoot, env, label, ...(near === null ? {} : { near }) });
+        store.updateRuntime({ ...runtime(id), terminal: created.terminal, paneId: created.paneId });
+        return created;
       });
     } catch (error: unknown) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -360,12 +328,15 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
       store.runtimeAlert({ id: `layout-uncertain-${saved.launchId}`, correlation: saved.launchId, payload: { kind: "layout-uncertain", employeeId: id, error: reason } });
       throw error;
     }
+    const latest = runtime(id);
+    if (latest.state === "uncertain" && latest.error !== null) throw new StoreConflictError(`Startup employee boot failed: ${latest.error}`);
+    return location;
   }
   function assertNotLaunching(ids: readonly string[]): void {
     const busy = ids.filter((id) => launchingIds.has(id));
     if (busy.length > 0) throw new StoreConflictError(`Employees ${busy.join(", ")} are already launching; follow progress through startup_staff and launch alerts`);
   }
-  // Pane launches wait for native readiness, so they run after the durable receipt returns, one at a time per coordinator.
+  // Pane spawns can be slow, so they run after the durable receipt returns, one at a time per coordinator.
   function launchInBackground(ids: readonly string[], step: (id: string) => Promise<void>): void {
     assertNotLaunching(ids);
     for (const id of ids) assertLaunchReadiness(runtime(id).settings);
@@ -387,49 +358,31 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
     assertStartupPath(root, manifest, "file");
     const base: Readonly<Record<string, string>> = { JP_SKILLS_HOME: config.skillsHome, STARTUP_ROOT: config.startupRoot, STARTUP_V7_MANIFEST: manifest };
     return current.settings.requested.harness === "omp"
-      ? { ...base, OMPCODE: "", OMP_PROFILE: config.profile, ...("herdrIntegration" in config ? { STARTUP_HERDR_OMP_EXTENSION: config.herdrIntegration } : {}) }
+      ? { ...base, OMPCODE: "", OMP_PROFILE: config.profile }
       : { ...base, CLAUDE_CONFIG_DIR: config.startupRoot };
   }
-  function ternArgv(saved: RuntimeBinding): string[] {
-    assertLaunchReadiness(saved.settings);
-    const selected = saved.settings.requested;
-    return ["/usr/bin/env", ...Object.entries(paneEnvironment(saved)).map(([key, value]) => `${key}=${value}`),
-      "omp", "--no-extensions", "--extension", launchArtifact(saved), "--cwd", config.boundRoot,
-      ...(selected.model.value === null && selected.role !== "pa" ? ompModelArgs(selected.role) : []), ...ompSettingsArgs(saved.settings)];
-  }
-  async function createEmployeeTab(id: string, label: string): Promise<Readonly<{ tabId: string; paneId: string }>> {
-    const saved = runtime(id);
-    return allocate(id, async () => {
-      if (tern !== undefined) {
-        const location = await tern.createTab({ cwd: config.boundRoot, argv: ternArgv(saved) });
-        return { tabId: location.tabId, paneId: location.blockId };
-      }
-      const tab = await herdr!.createCrew({ label, cwd: config.boundRoot, env: paneEnvironment(saved) });
-      return { tabId: tab.tabId, paneId: tab.rootPaneId };
-    });
+  function employeeArgv(current: RuntimeBinding): string[] {
+    const selected = current.settings.requested;
+    const bootstrap = launchArtifact(current);
+    if (selected.harness === "omp")
+      return ["omp", "--no-extensions", "--extension", bootstrap, "--cwd", config.boundRoot, ...(selected.model.value === null && selected.role !== "pa" ? ompModelArgs(selected.role) : []), ...ompSettingsArgs(current.settings)];
+    const files = claudeRuntimeFiles();
+    return ["claude", ...claudeEmployeeArgs({ sessionId: current.launchId, promptFile: bootstrap, settingsFile: files.settingsFile, mcpFile: files.mcpFile, name: `s-${current.launchId.replaceAll("-", "").slice(0, 28)}`, model: selected.model.value, effort: selected.effort.value })];
   }
   async function start(): Promise<void> {
-    let managerLocation: Readonly<{ paneId: string; tabId: string | null; terminalId: string; nativeSession: string }>;
-    if (tern !== undefined && "backend" in config) {
-      await tern.check();
-      if (!await tern.ownsProcess({ blockId: config.managerPaneId, pid: config.managerPid })) throw new StoreAuthorityError("Manager process is not owned by its Tern pane");
-      managerLocation = { paneId: config.managerPaneId, tabId: null, terminalId: config.managerPaneId, nativeSession: config.managerFile };
-    } else {
-      await herdr!.check();
-      const observations = await herdr!.observe();
-      const observed = observations.find((o) => o.paneId === config.managerPaneId && o.nativeSession === (managerHarness === "omp" ? config.managerFile : config.managerSession) && o.harness === managerHarness);
-      if (!observed) throw new StoreAuthorityError(managerHarness === "omp" ? "Manager pane does not report the actual native OMP manager transcript" : "Manager pane does not report the actual native Claude manager session");
-      managerLocation = { paneId: observed.paneId, tabId: observed.tabId, terminalId: observed.terminalId, nativeSession: managerHarness === "omp" ? config.managerFile : config.managerSession };
-    }
+    if (!await terminal.ownsProcess({ paneId: config.managerPaneId, pid: config.managerPid })) throw new StoreAuthorityError("Manager pane does not hold the saved manager process");
+    const managerLocation = { terminal: terminal.terminal, paneId: config.managerPaneId, nativeSession: managerHarness === "omp" ? config.managerFile : config.managerSession };
     store.initializeRoleSettings(managerHarness);
     store.compactRuntimeObservations();
     const currentManager = prepare("manager", config.managerCredential);
     if (currentManager.settings.requested.harness !== managerHarness) throw new StoreConflictError("The saved manager launch harness differs from its active native session; start a new manager session to apply that future-launch setting");
     if (managerHarness === "claude") claudeRuntimeFiles();
     if (currentManager.state === "prepared") store.updateRuntime({ ...currentManager, ...managerLocation, state: "starting" });
-
   }
-  async function admit(value: Readonly<{ credential: string; nativeSession: string; agentSessionId?: string; paneId: string; pid?: number; source: Source }>, signal?: AbortSignal): Promise<{ connection: string; lifecycleSequence?: number }> {
+  function admissible(state: RuntimeBinding["state"]): boolean {
+    return state === "starting" || state === "ready" || state === "uncertain";
+  }
+  async function admit(value: Readonly<{ credential: string; nativeSession: string; agentSessionId?: string; paneId: string; pid: number; source: Source }>, signal?: AbortSignal): Promise<{ connection: string; lifecycleSequence: number }> {
     const request = admissionSchema.parse(value);
     const saved = store.runtimeBindings().findLast((r) => r.credentialDigest === digest(request.credential));
     if (saved?.state === "abandoned") throw new StoreFenceError("Launch credential was abandoned by explicit manager recovery");
@@ -442,41 +395,36 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
     const attempt = randomUUID();
     admissionAttempts.set(saved.launchId, attempt);
     const harness = saved.settings.requested.harness;
-    if (tern !== undefined && saved.state === "starting" && saved.paneId === null) throw new AdmissionPendingError("Tern allocation is not committed yet");
-    if (tern !== undefined && (saved.state !== "starting" && saved.state !== "ready")) throw new StoreFenceError("Tern launch is not eligible for admission");
-    if (tern !== undefined && (request.pid === undefined || request.agentSessionId === undefined)) throw new StoreAuthorityError("Tern admission requires the native process and session identity");
-    const observation = tern === undefined ? (await herdr!.observe()).find((o) => o.paneId === request.paneId && o.nativeSession === request.nativeSession && o.harness === harness) : null;
-    const owned = tern === undefined ? false : await tern.ownsProcess({ blockId: request.paneId, pid: request.pid! });
+    if (saved.state === "starting" && saved.paneId === null) throw new AdmissionPendingError("Pane allocation is not committed yet");
+    if (!admissible(saved.state)) throw new StoreFenceError("Launch is not eligible for admission");
+    const agentSessionId = request.agentSessionId;
+    if (agentSessionId === undefined) throw new StoreAuthorityError("Admission requires the native process and session identity");
+    if (saved.terminal !== terminal.terminal || saved.paneId !== request.paneId || (saved.nativeSession !== null && saved.nativeSession !== request.nativeSession)) throw new StoreAuthorityError("Admission pane or native session does not match the saved launch");
+    const owned = await terminal.ownsProcess({ paneId: request.paneId, pid: request.pid });
     if (signal?.aborted) throw new StoreFenceError("Admission channel disconnected before commit");
     if (admissionAttempts.get(saved.launchId) !== attempt) throw new StoreFenceError("A newer admission superseded this admission attempt");
     if (employee(saved.employeeId).employment !== "hired" || runtime(saved.employeeId).launchId !== saved.launchId) throw new StoreFenceError("Launch changed during admission");
-    if (tern !== undefined) {
-      const live = runtime(saved.employeeId);
-      if ((live.state !== "starting" && live.state !== "ready") || live.paneId !== request.paneId || (live.nativeSession !== null && live.nativeSession !== request.nativeSession))
-        throw new StoreFenceError("Tern launch changed during process verification");
-    }
-    if (saved.paneId !== request.paneId || (saved.nativeSession !== null && saved.nativeSession !== request.nativeSession)) throw new StoreAuthorityError("Admission pane or native session does not match the saved launch");
-    if (tern !== undefined && !owned) throw new StoreAuthorityError("Native process is not owned by the reserved Tern pane");
-    if (tern === undefined && !observation) throw new AdmissionPendingError(`The expected pane has not reported its native ${harness === "omp" ? "OMP" : "Claude"} session yet; no admission was committed`);
-    const terminalId = tern !== undefined ? request.paneId : observation!.terminalId;
-    if (saved.terminalId !== null && saved.terminalId !== terminalId) throw new StoreAuthorityError("Admission terminal does not match the saved launch");
-    if (tern !== undefined && current.role === "manager" && "backend" in config && (request.pid !== config.managerPid || request.nativeSession !== config.managerFile || request.agentSessionId !== config.managerSession)) throw new StoreAuthorityError("Tern manager native identity conflicts with the configured manager");
+    const live = runtime(saved.employeeId);
+    if (!admissible(live.state) || live.paneId !== request.paneId || (live.nativeSession !== null && live.nativeSession !== request.nativeSession))
+      throw new StoreFenceError("Launch changed during process verification");
+    if (!owned) throw new StoreAuthorityError("Native process is not owned by the reserved pane");
+    if (current.role === "manager" && (request.pid !== config.managerPid || agentSessionId !== config.managerSession)) throw new StoreAuthorityError("Manager native identity conflicts with the configured manager");
     if (harness === "claude") {
-      if (request.nativeSession !== (current.role === "manager" ? config.managerSession : saved.nativeSession)) throw new StoreAuthorityError("Native Claude session conflicts with employee admission");
+      if (request.nativeSession !== (current.role === "manager" ? config.managerSession : saved.nativeSession) || agentSessionId !== request.nativeSession) throw new StoreAuthorityError("Native Claude session conflicts with employee admission");
     } else {
       const headers = readFileSync(request.nativeSession, "utf8").split("\n").filter((line) => line.trim()).map((line) => z.object({ type: z.string() }).passthrough().parse(JSON.parse(line))).filter((row) => row.type === "session");
-      if (headers.length !== 1 || (request.agentSessionId !== undefined && headers[0]?.id !== request.agentSessionId) || (current.role === "manager" && headers[0]?.id !== config.managerSession)) throw new StoreAuthorityError("Native transcript identity conflicts with employee admission");
+      if (headers.length !== 1 || headers[0]?.id !== agentSessionId) throw new StoreAuthorityError("Native transcript identity conflicts with employee admission");
     }
     if (current.nativeHandle === null || current.source === null) store.bindEmployee({ manager: store.managerBinding, binding: { employeeId: current.id, generation: saved.generation, nativeHandle: current.role === "manager" ? config.managerSession : `${request.nativeSession}#${saved.generation}`, source: saved.source, assignment: current.assignment } });
     const latestRuntime = runtime(current.id);
     if (latestRuntime.launchId !== saved.launchId || latestRuntime.state === "abandoned") throw new StoreFenceError("Launch was superseded during native admission");
     for (const [token, prior] of connections) if (prior.employeeId === current.id) revoke(token);
-    store.updateRuntime({ ...latestRuntime, state: "ready", error: null, nativeSession: request.nativeSession, terminalId, lastPoll: now(), lastSeen: now() });
+    store.updateRuntime({ ...latestRuntime, state: "ready", error: null, nativeSession: request.nativeSession, lastPoll: now(), lastSeen: now() });
     const connection = randomBytes(32).toString("hex");
-    connections.set(connection, { employeeId: current.id, generation: saved.generation, epoch: store.ownerEpoch, launchId: saved.launchId, nativeSession: request.nativeSession, connectionEpoch: randomUUID(), agentSessionId: request.agentSessionId ?? null, pid: request.pid ?? null, paneId: request.paneId });
-    const live = connections.get(connection)!;
-    store.admitRuntimeConnection({ startupRoot: root, harness, ownerId: store.ownerId, ownerEpoch: store.ownerEpoch, employeeId: current.id, generation: saved.generation, launchId: saved.launchId, nativeSession: request.nativeSession, agentSessionId: live.agentSessionId, connectionEpoch: live.connectionEpoch });
-    return tern === undefined ? { connection } : { connection, lifecycleSequence: latestRuntime.stateSequence ?? 0 };
+    connections.set(connection, { employeeId: current.id, generation: saved.generation, epoch: store.ownerEpoch, launchId: saved.launchId, nativeSession: request.nativeSession, connectionEpoch: randomUUID(), agentSessionId, pid: request.pid, paneId: request.paneId });
+    const admitted = connections.get(connection)!;
+    store.admitRuntimeConnection({ startupRoot: root, harness, ownerId: store.ownerId, ownerEpoch: store.ownerEpoch, employeeId: current.id, generation: saved.generation, launchId: saved.launchId, nativeSession: request.nativeSession, agentSessionId: admitted.agentSessionId, connectionEpoch: admitted.connectionEpoch });
+    return { connection, lifecycleSequence: latestRuntime.stateSequence ?? 0 };
   }
   function launchFailure(value: z.infer<typeof launchFailureSchema>): void {
     const request = launchFailureSchema.parse(value);
@@ -564,7 +512,7 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
   function progress(id: string): void { const current = runtime(id); store.updateRuntime({ ...current, lastProgress: now() }); }
   async function execute(connection: string, value: Json): Promise<Json> {
     const request = commandSchema.parse(value);
-    const current = tern === undefined ? actor(connection) : await verifiedActor(connection);
+    const current = await verifiedActor(connection);
     const workflowCommand = request.kind === "workflow_context" || request.kind === "workflow_limit" || request.kind === "workflow_start" || request.kind === "workflow_factory_start" || request.kind === "workflow_review";
     const before = request.kind === "begin_turn" || request.kind === "end_turn" || workflowCommand ? null : encode(store.snapshot());
     let output: unknown;
@@ -576,13 +524,6 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
         store.updateRuntime({ ...current.runtime, turnActive: true }); output = { admitted: true }; break;
       }
       case "workflow_context": {
-        if (tern === undefined) {
-          const observed = await herdr!.observe();
-          const admitted = connections.get(connection);
-          if (!admitted || !observed.some((entry) => entry.paneId === admitted.paneId && entry.nativeSession === admitted.nativeSession && entry.harness === current.runtime.settings.requested.harness))
-            throw new StoreFenceError("Bounded context requires the current observed native pane and session");
-          actor(connection);
-        }
         output = { ...store.workflowContext({ employee: current.binding, itemId: request.itemId }), launchId: current.runtime.launchId, nativeSession: current.runtime.nativeSession };
         break;
       }
@@ -593,13 +534,6 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
         break;
       case "workflow_start": {
         if (current.runtime.paneId === null) throw new StoreFenceError("Parent native pane is unavailable");
-        if (tern === undefined) {
-          const observed = await herdr!.observe();
-          const admitted = connections.get(connection);
-          if (!admitted || !observed.some((entry) => entry.paneId === admitted.paneId && entry.nativeSession === admitted.nativeSession && entry.harness === current.runtime.settings.requested.harness))
-            throw new StoreFenceError("Bounded launch requires the observed owning native pane and session");
-          actor(connection);
-        }
         const context = store.workflowContext({ employee: current.binding, itemId: request.itemId });
         const authority = store.createWorkflowAuthority({ employee: current.binding, itemId: context.itemId, claimId: context.claimId, workflow: request.workflow, limit: request.limit, launchKey: request.launchKey, assertConnection: () => { actor(connection); } });
         let bridge: WorkflowBridge | undefined;
@@ -612,13 +546,11 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
           const extension = join(config.skillsRoot, "extensions", "startup", "bounded-entry.ts");
           const directive = `Attach the inherited scope with bounded_attach. Review and landing authority remain with Startup. Execute the authenticated item assignment: ${encode(context.assignment)}`;
           const args = ["--no-extensions", "--extension", extension, "--cwd", config.boundRoot, "--profile", config.profile, ...ompModelArgs(current.employee.role)];
-          const receipt = tern !== undefined
-            ? await launcher.launch({ kind: "tern", runtime: tern, parentBlockId: current.runtime.paneId, scopeId: authority.rootId, launchKey: request.launchKey, cwd: config.boundRoot, argv: ["omp", ...args, directive] })
-            : await launcher.launch({ kind: "herdr", runtime: herdr!, parentPaneId: current.runtime.paneId, scopeId: authority.rootId, launchKey: request.launchKey, cwd: config.boundRoot, name: `w-${digest(request.launchKey).slice(0, 20)}`, harness: "omp", args: [...args, "--extension", ("herdrIntegration" in config ? config.herdrIntegration : ""), directive] });
+          const receipt = await launcher.launch({ runtime: terminal, near: current.runtime.paneId, label: `w-${digest(request.launchKey).slice(0, 20)}`, scopeId: authority.rootId, launchKey: request.launchKey, cwd: config.boundRoot, argv: ["omp", ...args, directive] });
           authority.launchState("accepted", jsonSchema.parse(receipt));
           output = { scopeId: authority.rootId, receipt, reviewAuthority: "startup", parentClaimId: context.claimId };
         } catch (error: unknown) {
-          try { authority.launchState("uncertain", error instanceof WorkflowLaunchUncertainError ? jsonSchema.parse(error.location) : null); } catch { /* A stale owner cannot update the saved intent. */ }
+          try { authority.launchState(error instanceof WorkflowLaunchFailedError ? "failed" : "uncertain", error instanceof WorkflowLaunchUncertainError ? jsonSchema.parse(error.location) : null); } catch { /* A stale owner cannot update the saved intent. */ }
           if (bridge) { workflowBridges.get(connection)?.delete(bridge); await bridge.close(); }
           throw error;
         }
@@ -627,13 +559,6 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
       case "workflow_factory_start": {
         manager(connection);
         if (current.runtime.paneId === null) throw new StoreFenceError("Manager native pane is unavailable");
-        if (tern === undefined) {
-          const observed = await herdr!.observe();
-          const admitted = connections.get(connection);
-          if (!admitted || !observed.some((entry) => entry.paneId === admitted.paneId && entry.nativeSession === admitted.nativeSession && entry.harness === current.runtime.settings.requested.harness))
-            throw new StoreFenceError("Factory launch requires the observed manager pane and session");
-          actor(connection);
-        }
         const authority = store.createFactoryAuthority({ manager: current.binding, itemIds: request.itemIds, limit: request.limit, launchKey: request.launchKey, assertConnection: () => { manager(connection); } });
         let bridge: WorkflowBridge | undefined;
         try {
@@ -645,13 +570,11 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
           const extension = join(config.skillsRoot, "extensions", "startup", "bounded-entry.ts");
           const directive = `Attach the inherited factory scope with bounded_attach. Dispatch its native planner and freeze the validated graph before item work; observe dependency readiness. Reviews and landing remain with Startup. Execute only these authenticated item assignments: ${encode(authority.assignments)}`;
           const args = ["--no-extensions", "--extension", extension, "--cwd", config.boundRoot, "--profile", config.profile, ...ompModelArgs("dev")];
-          const receipt = tern !== undefined
-            ? await launcher.launch({ kind: "tern", runtime: tern, parentBlockId: current.runtime.paneId, scopeId: authority.rootId, launchKey: request.launchKey, cwd: config.boundRoot, argv: ["omp", ...args, directive] })
-            : await launcher.launch({ kind: "herdr", runtime: herdr!, parentPaneId: current.runtime.paneId, scopeId: authority.rootId, launchKey: request.launchKey, cwd: config.boundRoot, name: `f-${digest(request.launchKey).slice(0, 20)}`, harness: "omp", args: [...args, "--extension", ("herdrIntegration" in config ? config.herdrIntegration : ""), directive] });
+          const receipt = await launcher.launch({ runtime: terminal, near: current.runtime.paneId, label: `f-${digest(request.launchKey).slice(0, 20)}`, scopeId: authority.rootId, launchKey: request.launchKey, cwd: config.boundRoot, argv: ["omp", ...args, directive] });
           authority.launchState("accepted", jsonSchema.parse(receipt));
           output = { scopeId: authority.rootId, receipt, reviewAuthority: "startup" };
         } catch (error: unknown) {
-          try { authority.launchState("uncertain", error instanceof WorkflowLaunchUncertainError ? jsonSchema.parse(error.location) : null); } catch { /* A stale owner cannot update the saved intent. */ }
+          try { authority.launchState(error instanceof WorkflowLaunchFailedError ? "failed" : "uncertain", error instanceof WorkflowLaunchUncertainError ? jsonSchema.parse(error.location) : null); } catch { /* A stale owner cannot update the saved intent. */ }
           if (bridge) { workflowBridges.get(connection)?.delete(bridge); await bridge.close(); }
           throw error;
         }
@@ -848,11 +771,11 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
         if (!pa) throw new StoreConflictError("PA reservation is missing");
         const saved = store.runtimeBindings().findLast((r) => r.employeeId === pa.id);
         if (saved) {
-          if (saved.state === "prepared") await launch(pa.id, await createEmployeeTab(pa.id, `${config.name} manager PA`));
+          if (saved.state === "prepared") await launch(pa.id, `${config.name} manager PA`, null);
           output = { employeeId: pa.id }; break;
         }
         prepare(pa.id, randomBytes(32).toString("hex"));
-        await launch(pa.id, await createEmployeeTab(pa.id, `${config.name} manager PA`));
+        await launch(pa.id, `${config.name} manager PA`, null);
         output = { employeeId: pa.id }; break;
       }
       case "hire": {
@@ -868,19 +791,9 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
         const saved = store.snapshot().intakes.find((i) => i.request.eventId === request.eventId);
         if (!saved) throw new StoreConflictError("Persist raw intake before delegating a crew");
         if (saved.teamId !== null) { output = store.snapshot().teams.find((t) => t.id === saved.teamId); break; }
-        const snapshot = store.snapshot();
-        const observations = tern === undefined ? await herdr!.observe() : [];
-        actor(connection);
-        const reusable = snapshot.teams.find((team) => team.state === "finished" && team.devs.length === request.developers && [team.architect, team.qa, ...team.devs].every((id) => {
-          const current = employee(id);
-          const bound = runtime(id);
-          return encode(store.roleSettings(current.role)) === encode(bound.settings) && current.assignment === null && current.error === null && bound.state === "ready" && !bound.turnActive && bound.error === null && observations.some((o) => o.harness === bound.settings.requested.harness && o.nativeSession === bound.nativeSession && o.terminalId === bound.terminalId && o.interactiveReady && ["idle", "done"].includes(o.state)) && !snapshot.messages.some((m) => m.recipient === id && m.status !== "acknowledged") && !snapshot.claims.some((c) => c.employeeId === id && c.status !== "settled") && !snapshot.grants.some((g) => g.employeeId === id && g.state !== "released");
-        }));
         store.recordTeamRequirement({ manager: current.binding, request: { eventId: request.eventId, developers: request.developers } });
-        const previous = new Map<string, RuntimeBinding>();
-        if (reusable) for (const id of [reusable.architect, reusable.qa, ...reusable.devs]) previous.set(id, runtime(id));
-        const ids: { architect: string; qa: string; devs: string[] } = reusable ? { architect: reusable.architect, qa: reusable.qa, devs: [...reusable.devs] } : { architect: "", qa: "", devs: [] };
-        if (!reusable) for (const role of ["architect", "qa", "dev"] as const) {
+        const ids: { architect: string; qa: string; devs: string[] } = { architect: "", qa: "", devs: [] };
+        for (const role of ["architect", "qa", "dev"] as const) {
           const source = loadProfile({ skillsRoot: config.skillsRoot, role, employeeId: "pending", generation: 1 }).source;
           const receipt = store.reserveHire({ authority: { kind: "employee", binding: current.binding }, request: { requestId: `crew-${request.eventId}-${role}`, role, additional: role === "dev" ? request.developers : 1, revision: source.roleRevision } });
           if (role === "dev") ids.devs = receipt.employees.map((e) => e.id);
@@ -888,38 +801,12 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
         }
         const members = [ids.architect, ids.qa, ...ids.devs];
         const team = store.reserveTeam({ manager: current.binding, request: { eventId: request.eventId, ...ids, cues: members.map((recipient) => ({ id: `crew-${request.eventId}-${recipient}`, recipient, kind: "assignment", correlation: request.eventId, payload: { kind: recipient === ids.architect ? "architect-intake" : "crew-ready", eventId: request.eventId, supervisor: recipient === ids.architect ? "manager" : ids.architect, raw: inputSummary(request.eventId, saved.request.input) } })) } });
-        for (const id of members) {
-          const prior = previous.get(id);
-          if (!prior) { prepare(id, randomBytes(32).toString("hex")); continue; }
-          const manifest = z.object({ credential: idSchema }).parse(JSON.parse(readFileSync(join(launchDirectory, `${prior.launchId}.json`), "utf8")));
-          if (digest(manifest.credential) !== prior.credentialDigest) throw new StoreConflictError("Idle crew launch credential conflicts with its saved identity");
-          const prepared = prepare(id, manifest.credential);
-          store.updateRuntime({ ...prepared, paneId: prior.paneId, terminalId: prior.terminalId, tabId: prior.tabId, nativeSession: prior.nativeSession, state: "starting" });
-        }
-        if (reusable) {
-          const prior = previous.get(ids.architect);
-          if (!prior?.tabId) throw new StoreConflictError("Idle crew tab identity is unavailable");
-          actor(connection);
-          await herdr!.renameCrew({ tabId: prior.tabId, label: `${config.name} crew ${team.id.slice(0, 8)}` });
-          actor(connection);
-          output = store.snapshot().teams.find((t) => t.id === team.id);
-          break;
-        }
-        let first: Readonly<{ tabId: string; paneId: string }> | null = null;
+        for (const id of members) prepare(id, randomBytes(32).toString("hex"));
+        let first: string | null = null;
         launchInBackground(members, async (id) => {
           actor(connection);
-          const bound = runtime(id);
-          const tab = first;
-          const location = tab === null ? await createEmployeeTab(id, `${config.name} crew ${team.id.slice(0, 8)}`) : await allocate(id, async () => {
-            if (tern !== undefined) {
-              const created = await tern.split({ blockId: tab.paneId, cwd: config.boundRoot, argv: ternArgv(bound) });
-              return { tabId: created.tabId, paneId: created.blockId };
-            }
-            return { tabId: tab.tabId, paneId: await herdr!.split({ paneId: tab.paneId, cwd: config.boundRoot, env: paneEnvironment(bound) }) };
-          });
-          first = tab ?? location;
-          actor(connection);
-          await launch(id, location);
+          const location = await launch(id, `${config.name} crew ${team.id.slice(0, 8)}`, first);
+          first ??= location.paneId;
         });
         output = store.snapshot().teams.find((t) => t.id === team.id); break;
       }
@@ -927,7 +814,7 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
         manager(connection);
         assertNotLaunching(request.employeeIds);
         if (request.employeeIds.some((id) => runtime(id).state !== "prepared")) throw new StoreAuthorityError("Existing launch requires identity reconciliation; never blindly start it again");
-        launchInBackground(request.employeeIds, async (id) => { actor(connection); const location = await createEmployeeTab(id, `${config.name} ${employee(id).role}`); actor(connection); await launch(id, location); });
+        launchInBackground(request.employeeIds, async (id) => { actor(connection); await launch(id, `${config.name} ${employee(id).role}`, null); });
         output = { activated: request.employeeIds }; break;
       }
       case "replace": {
@@ -940,23 +827,17 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
           output = { generation: replay.nextGeneration }; break;
         }
         const previous = runtime(request.employeeId);
-        if (tern !== undefined) {
-          if (previous.paneId === null || previous.ternObservation === undefined)
-            throw new StoreAuthorityError("Tern replacement cannot prove an unknown allocation or unobserved native process absent");
-          const absentBlock = await tern.isAbsent({ blockId: previous.paneId });
-          const absentProcess = await tern.isProcessAbsent({ pid: previous.ternObservation.pid });
-          await verifiedActor(connection);
-          const latest = runtime(request.employeeId);
-          if (latest.launchId !== previous.launchId || latest.stateSequence !== previous.stateSequence || latest.lastPoll !== previous.lastPoll || latest.lastSeen !== previous.lastSeen)
-            throw new StoreFenceError("Tern launch changed while verifying replacement evidence");
-          if (!absentBlock || !absentProcess || now() - Math.max(latest.lastPoll, latest.lastSeen) <= policy.connectionDeadlineMs)
-            throw new StoreAuthorityError("Replacement would duplicate a live or recently connected employee; stop and reconcile the original root first");
-        } else {
-          const launchName = `s-${previous.launchId.replaceAll("-", "").slice(0, 28)}`;
-          const observed = (await herdr!.observe()).some((o) => (previous.nativeSession !== null && o.nativeSession === previous.nativeSession) || (previous.paneId !== null && o.paneId === previous.paneId) || (previous.terminalId !== null && o.terminalId === previous.terminalId) || o.name === launchName);
-          actor(connection);
-          if (observed || now() - Math.max(previous.lastPoll, previous.lastSeen) <= policy.connectionDeadlineMs) throw new StoreAuthorityError("Replacement would duplicate a live or recently connected employee; stop and reconcile the original root first, including any unknown shell allocation");
-        }
+        const neverSpawned = previous.state === "prepared" && previous.paneId === null;
+        if (!neverSpawned && (previous.paneId === null || (previous.state === "ready" && previous.paneObservation === undefined)))
+          throw new StoreAuthorityError("Replacement cannot prove an unknown allocation or unobserved native process absent");
+        const absentPane = previous.paneId === null || await terminal.isAbsent({ paneId: previous.paneId });
+        const absentProcess = previous.paneObservation === undefined || await terminal.isProcessAbsent({ pid: previous.paneObservation.pid });
+        await verifiedActor(connection);
+        const latest = runtime(request.employeeId);
+        if (latest.launchId !== previous.launchId || latest.stateSequence !== previous.stateSequence || latest.lastPoll !== previous.lastPoll || latest.lastSeen !== previous.lastSeen)
+          throw new StoreFenceError("Launch changed while verifying replacement evidence");
+        if (!absentPane || !absentProcess || now() - Math.max(latest.lastPoll, latest.lastSeen) <= policy.connectionDeadlineMs)
+          throw new StoreAuthorityError("Replacement would duplicate a live or recently connected employee; stop and reconcile the original root first");
         const target = employee(request.employeeId);
         if (target.nativeHandle === null && target.source === null && previous.generation === target.generation + 1) {
           output = { generation: store.abandonUnadmittedRuntime({ manager: current.binding, employeeId: target.id, launchId: previous.launchId, evidence: request.evidence, verifiedAbsentAt: now(), connectionDeadlineMs: policy.connectionDeadlineMs }) };
@@ -1024,20 +905,18 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
       session.employeeId === binding.employeeId && session.generation === binding.generation && session.launchId === binding.launchId && session.nativeSession === binding.nativeSession;
   }
   async function poll(connection: string, settingsReport?: OmpSessionSettingsReport, sampleSequence?: number, nativeRoot?: NativeRoot): Promise<Poll> {
-    let current = tern === undefined ? actor(connection) : await verifiedActor(connection);
-    if (tern !== undefined) {
-      const sample = nativeRootSchema.parse(nativeRoot);
-      const admitted = connections.get(connection);
-      if (!admitted || admitted.pid !== sample.pid || admitted.paneId !== sample.paneId || admitted.agentSessionId !== sample.sessionId || current.runtime.paneId !== sample.paneId)
-        throw new StoreFenceError("Tern lifecycle identity does not match the authenticated native root");
-      store.observeRuntime({ employeeId: current.employee.id, generation: current.employee.generation, nativeSession: current.runtime.nativeSession!, state: sample.phase, sequence: sample.sequence, observedAt: now(), ternObservation: sample });
-      current = actor(connection);
-    } else if (nativeRoot !== undefined) throw new StoreAuthorityError("Native Tern lifecycle is not valid for a Herdr coordinator");
+    if (nativeRoot === undefined) throw new StoreFenceError("Poll requires the native lifecycle sample");
+    const sample = nativeRootSchema.parse(nativeRoot);
+    let current = await verifiedActor(connection);
+    const admitted = connections.get(connection);
+    if (!admitted || admitted.pid !== sample.pid || admitted.paneId !== sample.paneId || admitted.agentSessionId !== sample.sessionId || current.runtime.paneId !== sample.paneId)
+      throw new StoreFenceError("Native lifecycle identity does not match the authenticated native root");
+    store.observeRuntime({ employeeId: current.employee.id, generation: current.employee.generation, nativeSession: current.runtime.nativeSession!, state: sample.phase, sequence: sample.sequence, observedAt: now(), paneObservation: sample });
+    current = actor(connection);
     if (settingsReport !== undefined) {
       const report = ompSessionSettingsReportSchema.parse(settingsReport);
       const sequence = z.number().int().positive().safe().parse(sampleSequence);
-      const admitted = connections.get(connection);
-      if (current.runtime.settings.requested.harness !== "omp" || admitted?.agentSessionId === null || admitted?.agentSessionId === undefined ||
+      if (current.runtime.settings.requested.harness !== "omp" ||
         report.nativeSession !== current.runtime.nativeSession || report.agentSessionId !== admitted.agentSessionId)
         throw new StoreFenceError("OMP settings report does not match the authenticated native session and reserved launch generation");
       const identity = { startupRoot: root, harness: current.runtime.settings.requested.harness, ownerId: store.ownerId, ownerEpoch: store.ownerEpoch, employeeId: current.employee.id, generation: current.employee.generation, launchId: current.runtime.launchId, nativeSession: current.runtime.nativeSession!, agentSessionId: report.agentSessionId, connectionEpoch: admitted.connectionEpoch };
@@ -1053,9 +932,9 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
     store.updateRuntime({ ...runtime(current.employee.id), lastPoll: now() });
     const view = store.employeeView(current.employee.id);
     const available = turnAvailable(current.employee);
-    const admitted = (!view.team || !["reserved", "reconciliation", "finished"].includes(view.team.state)) && available;
+    const deliverable = (!view.team || !["reserved", "reconciliation", "finished"].includes(view.team.state)) && available;
     const nextClaim = view.claims.length === 0 ? view.messages[0] : undefined;
-    return { toolBlockReason: crewBlock(current.employee) ?? (view.claims.some((c) => c.status === "reconciliation") || view.grants.length > 0 ? "Reconcile saved uncertain claims and grants through the manager before technical work." : null), projection: `${profileText(profile(current.employee, current.employee.generation))}\nSTARTUP_CHECKPOINT=${encode(current.employee.checkpoint)}\nSTARTUP_TEAM=${encode(view.team)}\nSTARTUP_CLAIMS=${encode({ employeeId: current.employee.id, generation: current.employee.generation, claims: view.claims, readyMessageIds: view.claims.length === 0 ? view.messages.map((message) => message.id) : [] })}\nSTARTUP_INBOX=${encode({ selection: current.employee.role === "manager" ? "priority" : "fifo", nextClaim: nextClaim === undefined ? null : { tool: "startup_claim", arguments: {}, messageId: nextClaim.id, kind: nextClaim.kind, sender: nextClaim.sender, correlation: nextClaim.correlation }, deferredMessageCount: view.deferredMessageCount, latestPaReport: view.latestPaReport?.payload ?? null })}\nSTARTUP_ITEM_REVIEW=${encode(view.itemReview)}\nstartup_claim {} directly selects STARTUP_INBOX.nextClaim.messageId; no older administrative message must be consumed first. The ID is a selection receipt, not a tool argument.\nSettle only an outstanding current claim with startup_settle {result}. Do not copy claim IDs. If an existing native tool requires claimId, use the literal "current". On a nonretryable settlement error, follow its action; never repeat unchanged arguments.`, pendingMessageIds: admitted ? view.messages.map((m) => m.id) : [], waitReason: available ? waitReason(current.employee, view) : null };
+    return { toolBlockReason: crewBlock(current.employee) ?? (view.claims.some((c) => c.status === "reconciliation") || view.grants.length > 0 ? "Reconcile saved uncertain claims and grants through the manager before technical work." : null), projection: `${profileText(profile(current.employee, current.employee.generation))}\nSTARTUP_CHECKPOINT=${encode(current.employee.checkpoint)}\nSTARTUP_TEAM=${encode(view.team)}\nSTARTUP_CLAIMS=${encode({ employeeId: current.employee.id, generation: current.employee.generation, claims: view.claims, readyMessageIds: view.claims.length === 0 ? view.messages.map((message) => message.id) : [] })}\nSTARTUP_INBOX=${encode({ selection: current.employee.role === "manager" ? "priority" : "fifo", nextClaim: nextClaim === undefined ? null : { tool: "startup_claim", arguments: {}, messageId: nextClaim.id, kind: nextClaim.kind, sender: nextClaim.sender, correlation: nextClaim.correlation }, deferredMessageCount: view.deferredMessageCount, latestPaReport: view.latestPaReport?.payload ?? null })}\nSTARTUP_ITEM_REVIEW=${encode(view.itemReview)}\nstartup_claim {} directly selects STARTUP_INBOX.nextClaim.messageId; no older administrative message must be consumed first. The ID is a selection receipt, not a tool argument.\nSettle only an outstanding current claim with startup_settle {result}. Do not copy claim IDs. If an existing native tool requires claimId, use the literal "current". On a nonretryable settlement error, follow its action; never repeat unchanged arguments.`, pendingMessageIds: deliverable ? view.messages.map((m) => m.id) : [], waitReason: available ? waitReason(current.employee, view) : null };
   }
   function alertOnce(value: Readonly<{ id: string; correlation: string; payload: Json }>): void {
     if (!store.hasMessage(value.id)) store.runtimeAlert(value);
@@ -1083,47 +962,22 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
       errors.push({ component, employeeId, error: detail });
       alertOnce({ id: `supervision-${component}-${employeeId ?? "all"}-${digest(detail).slice(0, 12)}`, correlation: "manager-supervision", payload: { kind: `${component}-unavailable`, employeeId, error: detail, observedAt: now() } });
     }
-    let observations: readonly HerdrObservation[] = [];
-    if (tern === undefined) {
-      try { observations = await herdr!.observe(); }
-      catch (error: unknown) { failure("herdr", null, error); }
-    } else {
-      try { await tern.check(); }
-      catch (error: unknown) { failure("tern", null, error); }
-    }
-    observerAvailable = !errors.some((error) => error.component === (tern === undefined ? "herdr" : "tern"));
-    if (tern !== undefined && observerAvailable) {
+    try { await terminal.process({ paneId: config.managerPaneId }); }
+    catch (error: unknown) { failure("terminal", null, error); }
+    if (errors.length === 0) {
       for (const [connection, admitted] of connections) {
-        if (admitted.pid === null || !await tern.ownsProcess({ blockId: admitted.paneId, pid: admitted.pid })) {
+        let owned: boolean;
+        try { owned = await terminal.ownsProcess({ paneId: admitted.paneId, pid: admitted.pid }); }
+        catch (error: unknown) { failure("terminal", admitted.employeeId, error); continue; }
+        if (!owned) {
           revoke(connection);
-          failure("observation", admitted.employeeId, "Tern native process is not live in its reserved pane");
+          failure("observation", admitted.employeeId, `Native process ${admitted.pid} is not live in its reserved pane ${admitted.paneId}`);
         }
       }
     }
-    for (const saved of currentRuntimes().filter((r) => tern === undefined && observerAvailable && r.state === "ready" && r.employeeId !== "manager")) {
-      try {
-        const observation = observations.find((o) => o.harness === saved.settings.requested.harness && o.nativeSession === saved.nativeSession && o.terminalId === saved.terminalId);
-        if (!observation) {
-          errors.push({ component: "observation", employeeId: saved.employeeId, error: "Herdr session not observed" });
-          store.updateRuntime({ ...saved, error: "Herdr session not observed" });
-          alertOnce({ id: `offline-${saved.launchId}-${saved.stateSequence}`, correlation: saved.launchId, payload: { kind: "employee-offline", employeeId: saved.employeeId, observedAt: now() } });
-          continue;
-        }
-        if (observation.stateSequence < (saved.stateSequence ?? 0)) {
-          errors.push({ component: "observation", employeeId: saved.employeeId, error: "Herdr lifecycle sequence regressed; reconcile session identity" });
-          store.updateRuntime({ ...saved, error: "Herdr lifecycle sequence regressed; reconcile session identity" });
-          alertOnce({ id: `gap-${saved.launchId}-${saved.stateSequence}`, correlation: saved.launchId, payload: { kind: "observation-gap", employeeId: saved.employeeId, observedAt: now() } });
-          continue;
-        }
-        if (saved.error !== null) store.updateRuntime({ ...saved, error: null });
-        store.observeRuntime({ employeeId: saved.employeeId, generation: saved.generation, nativeSession: saved.nativeSession!, state: observation.state, sequence: observation.stateSequence, observedAt: now() });
-      } catch (error: unknown) { failure("observation", saved.employeeId, error); }
-    }
+    observerAvailable = !errors.some((error) => error.component === "terminal");
     const managerRuntime = runtime("manager");
-    const managerObserved = tern === undefined
-      ? observations.some((o) => o.harness === managerRuntime.settings.requested.harness && o.nativeSession === managerRuntime.nativeSession && o.terminalId === managerRuntime.terminalId)
-      : [...connections.values()].some((entry) => entry.employeeId === "manager");
-    if (tern === undefined && observerAvailable && managerObserved) store.updateRuntime({ ...managerRuntime, lastSeen: now() });
+    const managerObserved = [...connections.values()].some((entry) => entry.employeeId === "manager");
     const managerOffline = (observerAvailable && !managerObserved) || now() - managerRuntime.lastPoll > policy.connectionDeadlineMs;
     const snapshot = store.supervisionView();
     if (managerOffline) {
@@ -1179,8 +1033,7 @@ export function openCoordinator(input: Readonly<{ store: StartupStore; config: C
       }
     },
     hostAssociations: (query) => {
-      if (!("herdrSession" in config)) throw new StoreAuthorityError("Herdr host associations are unavailable for the Tern backend");
-      return store.hostAssociations({ ...hostAssociationQuerySchema.parse(query), herdrSession: config.herdrSession, connectionDeadlineMs: policy.connectionDeadlineMs });
+      return store.hostAssociations({ ...hostAssociationQuerySchema.parse(query), terminal: config.terminal, connectionDeadlineMs: policy.connectionDeadlineMs });
     },
     hostSettings: (query) => {
       const limit = z.number().int().min(1).max(100).parse(query.limit);
@@ -1238,7 +1091,7 @@ export function serveCoordinator(input: Readonly<{ coordinator: Coordinator; soc
         socket.data.pending = true;
         try {
           const admitted = admissionSchema.parse(JSON.parse(String(message)));
-          const receipt = await input.coordinator.admit({ credential: admitted.credential, nativeSession: admitted.nativeSession, paneId: admitted.paneId, source: admitted.source, ...(admitted.agentSessionId === undefined ? {} : { agentSessionId: admitted.agentSessionId }), ...(admitted.pid === undefined ? {} : { pid: admitted.pid }) }, socket.data.abort.signal);
+          const receipt = await input.coordinator.admit({ credential: admitted.credential, nativeSession: admitted.nativeSession, paneId: admitted.paneId, source: admitted.source, pid: admitted.pid, ...(admitted.agentSessionId === undefined ? {} : { agentSessionId: admitted.agentSessionId }) }, socket.data.abort.signal);
           if (socket.data.abort.signal.aborted) { input.coordinator.revoke(receipt.connection); return; }
           socket.data.connection = receipt.connection;
           socket.send(JSON.stringify(receipt));
@@ -1296,7 +1149,6 @@ export function serveCoordinator(input: Readonly<{ coordinator: Coordinator; soc
       if (!authorization?.startsWith("Bearer ")) throw new StoreAuthorityError("Employee connection credential is required");
       const connection = authorization.slice(7);
       if (request.method === "POST" && path === "/disconnect") { input.coordinator.revoke(connection); return Response.json({ revoked: true }); }
-      if (request.method === "GET" && path === "/poll") return Response.json(await input.coordinator.poll(connection));
       if (request.method === "POST" && path === "/poll") { const sample = coordinatorPollSchema.parse(await request.json()); return Response.json(await input.coordinator.poll(connection, sample.report, sample.sequence, sample.nativeRoot)); }
       if (request.method === "POST" && path === "/command") return Response.json(await input.coordinator.command(connection, jsonSchema.parse(await request.json())));
       return Response.json({ error: "unknown_endpoint" }, { status: 404 });

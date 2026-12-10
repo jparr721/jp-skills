@@ -106,6 +106,7 @@ import {
   type ItemTransition,
 } from "./items";
 import { dispatchWorkflow, executeWorkflow, type WorkflowRequest, type WorkflowView } from "./workflow-engine";
+import type { PaneRef } from "./terminal-runtime";
 import type { WorkflowBridgeAuthority, WorkflowRoleAssignment, WorkflowRunHandoff } from "./workflow-bridge";
 type WorkflowRoleReceipt = Parameters<NonNullable<WorkflowBridgeAuthority["settleRole"]>>[2];
 // Historical-envelope consumer: intentionally non-strict projection of the four core receipt fields. Producers stay strict; the saved immutable result is never rewritten.
@@ -158,7 +159,7 @@ const workflowChildSchema = z.strictObject({
 const workflowLaunchSchema = z.strictObject({
   launchKey: idSchema, scopeId: idSchema, claimId: idSchema, employeeId: idSchema,
   generation: timeSchema, ownerEpoch: timeSchema,
-  state: z.enum(["starting", "accepted", "uncertain", "closed"]), location: jsonSchema.nullable(),
+  state: z.enum(["starting", "accepted", "uncertain", "failed", "closed"]), location: jsonSchema.nullable(),
   handoff: z.strictObject({ items: z.array(z.strictObject({ itemId: idSchema, worktree: z.string().startsWith("/"), head: z.string().regex(/^[0-9a-f]{40}([0-9a-f]{24})?$/), prNumber: z.number().int().positive().safe() })).min(1) }).optional(),
 }).readonly();
 function requireWorkflowHandoff(children: readonly z.infer<typeof workflowChildSchema>[], workflow: "factory" | "pipeline" | "hotfix", handoff: WorkflowRunHandoff["items"][number]): void {
@@ -399,7 +400,7 @@ export type Snapshot = Readonly<{
 const supervisionAlertSchema = z.object({
   kind: z.string(), employeeId: z.string().optional(), observedAt: z.number().optional(),
   lastProgress: z.number().optional(), itemId: z.string().optional(), revision: z.number().optional(),
-  inputId: z.string().optional(), claimId: z.string().nullable().optional(), herdrObserved: z.boolean().nullable().optional(),
+  inputId: z.string().optional(), claimId: z.string().nullable().optional(), terminalObserved: z.boolean().nullable().optional(),
 });
 
 export function openStore(args: {
@@ -513,7 +514,7 @@ export function openStore(args: {
         const member = read("employee", presenceId, employeeSchema);
         const runtime = runtimeFor(presenceId);
         const recoveredAt = runtime === null ? 0 : data.kind === "manager-offline"
-          ? data.herdrObserved === true ? runtime.lastPoll : Math.min(runtime.lastSeen, runtime.lastPoll)
+          ? data.terminalObserved === true ? runtime.lastPoll : Math.min(runtime.lastSeen, runtime.lastPoll)
           : data.kind === "observation-gap" ? runtime.lastSeen : runtime.lastPoll;
         if (member?.employment === "retired" || (runtime !== null && runtime.error === null && recoveredAt > data.observedAt)) return null;
         return data.kind === "observation-gap" ? 2 : 0;
@@ -2381,7 +2382,7 @@ export function openStore(args: {
             ...factories.filter((scope) => scope.items.some((item) => item.itemId === row.id)).map((scope) => scope.id),
           ]);
           const reviews = all("workflowReview", workflowReviewSchema).filter((review) => review.changeId === row.id);
-          if (launches.some((launch) => activeScopeIds.has(launch.scopeId) && launch.state !== "closed") ||
+          if (launches.some((launch) => activeScopeIds.has(launch.scopeId) && launch.state !== "closed" && launch.state !== "failed") ||
               all("workflowChild", workflowChildSchema).some((child) => child.itemId === row.id && (child.state === "active" || child.state === "uncertain")) ||
               reviews.some((review) => review.state !== "completed" || review.verdict === null)) {
             blocked.push({ itemId: row.id, reason: "active or uncertain workflow evidence requires reconciliation" }); continue;
@@ -3281,7 +3282,7 @@ export function openStore(args: {
           reviews: selected("SELECT payload FROM records WHERE kind='workflowReview' AND json_extract(payload,'$.changeId')=?", [saved.itemId], workflowReviewSchema), reviewLimit: saved.limit, workflow: saved.workflow };
       };
       return {
-        launchState: (state: "accepted" | "uncertain", location: Json | null): void => tx(() => {
+        launchState: (state: "accepted" | "uncertain" | "failed", location: Json | null): void => tx(() => {
           validate();
           const saved = read("workflowLaunch", input.launchKey, workflowLaunchSchema);
           if (saved === null || saved.scopeId !== rootId || saved.state !== "starting")
@@ -3505,7 +3506,7 @@ export function openStore(args: {
           const saved = scope(scopeId);
           return saved.items.some((item) => item.itemId === itemId) ? read("workflowTarget", itemId, z.string().min(1)) : null;
         }),
-        launchState: (state: "accepted" | "uncertain", location: Json | null): void => tx(() => {
+        launchState: (state: "accepted" | "uncertain" | "failed", location: Json | null): void => tx(() => {
           scope(root.id);
           const launch = read("workflowLaunch", input.launchKey, workflowLaunchSchema);
           if (launch === null || launch.scopeId !== root.id || launch.state !== "starting") throw new StoreFenceError("Factory launch intent is no longer pending");
@@ -3731,7 +3732,7 @@ export function openStore(args: {
         if (result.kind !== "uncertain" && selected("SELECT payload FROM records WHERE kind='workflowChild' AND json_extract(payload,'$.claimId')=?", [claim.id], workflowChildSchema).some((child) => child.state === "active" || child.state === "uncertain"))
           throw new StoreRecoveryError("The parent claim has active or uncertain bounded child effects; reconcile them before settling");
         if (result.kind !== "uncertain" && selected("SELECT payload FROM records WHERE kind='workflowRunClaim' AND json_extract(payload,'$.claimId')=?", [claim.id], workflowRunClaimSchema)
-          .some((link) => read("workflowLaunch", link.launchKey, workflowLaunchSchema)?.state !== "closed"))
+          .some((link) => !["closed", "failed"].includes(read("workflowLaunch", link.launchKey, workflowLaunchSchema)?.state ?? "")))
           throw new StoreRecoveryError("The parent claim has a bounded run without an authenticated completed handoff");
         const incoming: Message | null = read(
           "message",
@@ -4402,18 +4403,18 @@ export function openStore(args: {
           throw new StoreFenceError("Runtime identity or timestamp regressed");
         if (saved.stateSequence !== null && (runtime.stateSequence === null || runtime.stateSequence < saved.stateSequence))
           throw new StoreFenceError("Runtime lifecycle observation checkpoint regressed");
-        if (runtime.state === "ready" && (runtime.nativeSession === null || runtime.paneId === null || runtime.terminalId === null))
-          throw new StoreAuthorityError("Runtime readiness requires pane, terminal and native session evidence");
+        if (runtime.state === "ready" && (runtime.nativeSession === null || runtime.terminal === null || runtime.paneId === null))
+          throw new StoreAuthorityError("Runtime readiness requires terminal, pane and native session evidence");
         put("runtimeBinding", key, runtime);
         return runtime;
       });
     },
     async dispatchRuntimeAllocation(
       input: RuntimeBinding,
-      effect: () => Promise<Readonly<{ tabId: string; paneId: string }>>,
-    ): Promise<Readonly<{ tabId: string; paneId: string }>> {
+      effect: () => Promise<PaneRef>,
+    ): Promise<PaneRef> {
       const key = `${input.employeeId}/${input.generation}`;
-      let location: Readonly<{ tabId: string; paneId: string }> | null = null;
+      let location: PaneRef | null = null;
       const adapter = {
         transaction: <T>(run: () => T): T => tx(run),
         read: (): WorkflowView => {
@@ -4454,9 +4455,9 @@ export function openStore(args: {
       if (location === null) throw new StoreRecoveryError("Native allocation returned no location");
       return location;
     },
-    hostAssociations(input: Readonly<{ after: string | null; limit: number; herdrSession: string; connectionDeadlineMs: number }>): HostAssociationPage {
+    hostAssociations(input: Readonly<{ after: string | null; limit: number; terminal: string; connectionDeadlineMs: number }>): HostAssociationPage {
       const query = hostAssociationQuerySchema.parse({ after: input.after, limit: input.limit });
-      const herdrSession = idSchema.parse(input.herdrSession);
+      const terminal = idSchema.parse(input.terminal);
       const deadline = z.number().int().positive().safe().parse(input.connectionDeadlineMs);
       if (closed) throw new StoreFenceError("Association owner connection is closed");
       return db.transaction(() => {
@@ -4475,17 +4476,17 @@ export function openStore(args: {
           if (runtime.generation !== entry.generation) return unavailable("stale-generation");
           if (runtime.state !== "ready") return unavailable("runtime-not-ready");
           if (runtime.error !== null || entry.error !== null) return unavailable("runtime-error");
-          if (runtime.terminalId === null) return unavailable("missing-terminal");
-          if (runtime.nativeSession === null || runtime.paneId === null || runtime.observedState === "offline" || runtime.observedState === "unknown") return unavailable("unobserved");
+          if (runtime.terminal !== terminal || runtime.paneId === null) return unavailable("missing-pane");
+          if (runtime.nativeSession === null || runtime.observedState === "offline" || runtime.observedState === "unknown") return unavailable("unobserved");
           const connection = read("runtimeConnection", runtime.launchId, runtimeConnectionSchema);
           const identity = connection?.identity;
           if (!connection?.connected || identity === undefined || identity.ownerId !== owner.id || identity.ownerEpoch !== epoch || identity.startupRoot !== scope.startupRoot || identity.employeeId !== entry.id || identity.generation !== entry.generation || identity.launchId !== runtime.launchId || identity.harness !== runtime.settings.requested.harness || identity.nativeSession !== runtime.nativeSession) return unavailable("stale-connection");
           if (entry.nativeHandle === null || entry.source === null || encode(entry.source) !== encode(runtime.source)) return unavailable("stale-source");
           if (runtime.lastSeen === 0 || runtime.lastSeen > observedAt || observedAt - runtime.lastSeen > deadline) return unavailable("stale-observation");
           if (runtime.lastPoll === 0 || runtime.lastPoll > observedAt || observedAt - runtime.lastPoll > deadline) return unavailable("stale-poll");
-          return { ...base, status: "current", launchId: runtime.launchId, harness: runtime.settings.requested.harness, nativeSession: runtime.nativeSession, terminalId: runtime.terminalId, source: runtime.source, lastSeen: runtime.lastSeen, lastPoll: runtime.lastPoll };
+          return { ...base, status: "current", launchId: runtime.launchId, harness: runtime.settings.requested.harness, nativeSession: runtime.nativeSession, paneId: runtime.paneId, source: runtime.source, lastSeen: runtime.lastSeen, lastPoll: runtime.lastPoll };
         });
-        return hostAssociationPageSchema.parse({ state: "observed", scope, ownerId: owner.id, ownerEpoch: epoch, revision: controlRevision(db), observedAt, herdrSession, freshness: { leaseExpiresAt: lease.expires, connectionDeadlineMs: deadline }, total: employees.length, nextCursor: start + query.limit < employees.length ? rows.at(-1)?.employeeId : null, rows });
+        return hostAssociationPageSchema.parse({ state: "observed", scope, ownerId: owner.id, ownerEpoch: epoch, revision: controlRevision(db), observedAt, terminal, freshness: { leaseExpiresAt: lease.expires, connectionDeadlineMs: deadline }, total: employees.length, nextCursor: start + query.limit < employees.length ? rows.at(-1)?.employeeId : null, rows });
       }).deferred();
     },
     runtimeBindings(): readonly RuntimeBinding[] {
@@ -4554,7 +4555,7 @@ export function openStore(args: {
     employeeRuntime(employeeId: string, minimumGeneration: number): RuntimeBinding | null {
       return selected("SELECT payload FROM records WHERE kind='runtimeBinding' AND json_extract(payload,'$.employeeId')=? AND json_extract(payload,'$.generation')>=? ORDER BY json_extract(payload,'$.generation') DESC LIMIT 1", [employeeId, minimumGeneration], runtimeBindingSchema)[0] ?? null;
     },
-    observeRuntime(input: Readonly<{ employeeId: string; generation: number; nativeSession: string; state: NonNullable<RuntimeBinding["observedState"]>; sequence: number; observedAt: number; ternObservation?: NativeRoot }>): void {
+    observeRuntime(input: Readonly<{ employeeId: string; generation: number; nativeSession: string; state: NonNullable<RuntimeBinding["observedState"]>; sequence: number; observedAt: number; paneObservation?: NativeRoot }>): void {
       tx(() => {
         const key = `${input.employeeId}/${input.generation}`;
         const runtime = read("runtimeBinding", key, runtimeBindingSchema);
@@ -4562,14 +4563,14 @@ export function openStore(args: {
           throw new StoreFenceError("Observation does not match the bound native session");
         if (runtime.state === "abandoned") throw new StoreFenceError("Runtime generation was abandoned by manager recovery");
         const sequence = timeSchema.parse(input.sequence);
-        const ternObservation = input.ternObservation === undefined ? undefined : nativeRootSchema.parse(input.ternObservation);
-        if (ternObservation !== undefined) {
-          if (ternObservation.paneId !== runtime.paneId || ternObservation.sequence !== sequence || ternObservation.phase !== input.state)
-            throw new StoreFenceError("Tern lifecycle observation does not match the reserved runtime");
+        const paneObservation = input.paneObservation === undefined ? undefined : nativeRootSchema.parse(input.paneObservation);
+        if (paneObservation !== undefined) {
+          if (paneObservation.paneId !== runtime.paneId || paneObservation.sequence !== sequence || paneObservation.phase !== input.state)
+            throw new StoreFenceError("Pane lifecycle observation does not match the reserved runtime");
           const checkpoint = runtime.stateSequence ?? 0;
           if (sequence < checkpoint || sequence > checkpoint + 1 ||
-              (sequence === checkpoint && (runtime.ternObservation === undefined || encode(runtime.ternObservation) !== encode(ternObservation))))
-            throw new StoreFenceError("Tern lifecycle sequence regressed, skipped, or conflicts with its saved observation");
+              (sequence === checkpoint && (runtime.paneObservation === undefined || encode(runtime.paneObservation) !== encode(paneObservation))))
+            throw new StoreFenceError("Pane lifecycle sequence regressed, skipped, or conflicts with its saved observation");
         }
         if (runtime.stateSequence !== null && sequence < runtime.stateSequence)
           throw new StoreFenceError("Lifecycle observation sequence regressed");
@@ -4592,7 +4593,7 @@ export function openStore(args: {
           }, null);
           compactObservations(selected("SELECT payload FROM records WHERE kind='message' AND json_extract(payload,'$.recipient')='manager' AND json_extract(payload,'$.status')='pending' AND json_extract(payload,'$.correlation')=? AND json_extract(payload,'$.payload.kind')='runtime-observation' ORDER BY json_extract(payload,'$.sequence') DESC", [runtime.launchId], messageSchema));
         }
-        put("runtimeBinding", key, { ...runtime, stateSequence: sequence, observedState: input.state, lastSeen: observedAt, ...(ternObservation === undefined ? {} : { ternObservation }) });
+        put("runtimeBinding", key, { ...runtime, stateSequence: sequence, observedState: input.state, lastSeen: observedAt, ...(paneObservation === undefined ? {} : { paneObservation }) });
       });
     },
     compactRuntimeObservations(): Readonly<{ acknowledged: number }> {
