@@ -2,6 +2,12 @@
 
 `VERSION` at the repo root is the version source of truth. The installed copy lives in `<canonical-home>/config.json` (`installed_version`); canonical home is `$JP_SKILLS_HOME`, else `$XDG_CONFIG_HOME/jp-skills`, else `~/.config/jp-skills`.
 
+## [11.0.1] - 2026-12-10
+
+- `jp-html-ui`: `serve.py` installs its SIGTERM handler before it prints the `server-started` line. Before this fix, a stop signal that arrived immediately after that line ended the server with no `server-stopped` file.
+- Startup extension tests: the cleanup step does not wait for the stop of the fake server. On Bun 1.3.14, that stop never finished after the server closed a WebSocket, and two tests timed out in CI.
+- `jp-project` tests: the test file registers the loaded script as a module. Without that, the file did not load on Python 3.14.
+
 ## [11.0.0] - 2026-12-10
 
 Breaking: Tern support is removed. No terminal tool is built into the repo. A terminal is now a registry entry that you register once with `jp-workers`. A Startup root that an older runtime saved is refused, so boot a new root. The scripts need Python 3.11 or newer.

@@ -93,7 +93,7 @@ Startup procedures:
 
 ## Versioning
 
-`VERSION` at the repo root is the version source of truth (11.0.0). `CHANGELOG.md` records every release; v1.0.0 logs the breaking changes. Consumers pin trust to released versions, not `main`.
+`VERSION` at the repo root is the version source of truth (11.0.1). `CHANGELOG.md` records every release; v1.0.0 logs the breaking changes. Consumers pin trust to released versions, not `main`.
 
 ## Stable home
 

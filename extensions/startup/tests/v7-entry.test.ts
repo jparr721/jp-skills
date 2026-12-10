@@ -186,7 +186,7 @@ function fixtureFor(ompProfile: string) {
       return Response.json({ type: "image", data: "fixture-image", mimeType: "image/png" });
     return commandResponse?.clone() ?? Response.json(command);
   } });
-  cleanup.push(() => server.stop(true));
+  cleanup.push(() => { void server.stop(true); });
   async function emit(name: string, event: unknown, context: NativeContext): Promise<unknown> {
     let value: unknown = undefined;
     for (const handler of handlers.get(name) ?? []) {
@@ -646,7 +646,7 @@ test("existing live runtime intent is reused without spawning a duplicate host",
   writeFileSync(join(stateDirectory, "runtime-config.json"), JSON.stringify(config), { mode: 0o600 });
   writeFileSync(join(stateDirectory, "runtime-launch.json"), JSON.stringify({ state: "spawned", pid: process.pid, startedAt: 1 }), { mode: 0o600 });
   const server = Bun.serve({ unix: config.socketPath, fetch: (): Response => Response.json({ status: "running" }) });
-  cleanup.push(() => server.stop(true));
+  cleanup.push(() => { void server.stop(true); });
   expect(await launchRuntimeHost(config)).toEqual(config);
   expect(statSync(join(stateDirectory, "runtime-config.json")).mode & 0o777).toBe(0o600);
 });
@@ -1227,7 +1227,7 @@ async function lifecycleOwnerFixture() {
     if (commandResultBarrier !== null) { commandResultBarrier.entered(); await commandResultBarrier.wait; }
     return result;
   } }, socketPath: config.socketPath });
-  cleanup.push(() => server.stop(true));
+  cleanup.push(() => { void server.stop(true); });
   const launched = store.runtimeBindings().find((bound) => bound.employeeId !== "manager");
   if (launched === undefined || launched.paneId === null) throw new Error("Missing PA launch");
   const sessionId = `s-${launched.launchId.replaceAll("-", "").slice(0, 28)}`;

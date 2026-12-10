@@ -198,6 +198,8 @@ def main():
             'key': session.key, 'url': f'http://{args.url_host}:{port}/?key={session.key}',
             'screen_dir': str(session.screens), 'events': str(session.events),
             'started_at': now()}
+    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(
+        target=server.shutdown, daemon=True).start())
     info_file = root / 'server-info'
     fd = os.open(info_file, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     os.fchmod(fd, 0o600)
@@ -213,8 +215,6 @@ def main():
                 return
 
     threading.Thread(target=idle_watch, daemon=True).start()
-    signal.signal(signal.SIGTERM, lambda *_: threading.Thread(
-        target=server.shutdown, daemon=True).start())
     try:
         server.serve_forever()
     finally:

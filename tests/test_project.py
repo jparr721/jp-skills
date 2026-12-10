@@ -24,6 +24,7 @@ def load_project():
     spec = importlib.util.spec_from_file_location('jp_project', SKILL / 'scripts/project.py')
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
+    sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
@@ -621,6 +622,7 @@ class ConcurrencyTests(ProjectCase):
     RACER = ('import importlib.util, sys, time\n'
              'spec = importlib.util.spec_from_file_location("racer", sys.argv[1])\n'
              'module = importlib.util.module_from_spec(spec)\n'
+             'sys.modules[spec.name] = module\n'
              'spec.loader.exec_module(module)\n'
              'original = module.load\n'
              'def slow(project):\n'
