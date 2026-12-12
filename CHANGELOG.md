@@ -2,6 +2,13 @@
 
 `VERSION` at the repo root is the version source of truth. The installed copy lives in `<canonical-home>/config.json` (`installed_version`); canonical home is `$JP_SKILLS_HOME`, else `$XDG_CONFIG_HOME/jp-skills`, else `~/.config/jp-skills`.
 
+## [11.1.0] - 2026-12-12
+
+- Add `vendor/`: a registry of third-party skills, kept as unmodified copies of an upstream directory at a pinned commit. `vendor/scripts/vendor.py` adds a skill from a git URL (it finds `SKILL.md`), reports upstream changes, updates pins by replacing the whole directory, restores local edits and verifies each copy against its content hash. A test runs `verify`, so CI fails on a hand edit. When the skill directory has no license, the upstream root license is kept in `vendor/licenses/`.
+- Vendor `no-slop-ui` from LeoStehlik/no-slop-ui and `simple-english` from AminBlg/SimpleEnglish.
+- `relink.py` links vendored skills unprefixed into the five registries, refuses names that collide with jp- or jpstack skills and removes links to vendored skills that were removed.
+- `jp-upgrading-jp-skills` checks vendored skills for upstream changes on every upgrade. The agent reads each update diff before it keeps it.
+
 ## [11.0.1] - 2026-12-10
 
 - `jp-html-ui`: `serve.py` installs its SIGTERM handler before it prints the `server-started` line. Before this fix, a stop signal that arrived immediately after that line ended the server with no `server-stopped` file.

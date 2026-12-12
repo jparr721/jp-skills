@@ -2,7 +2,8 @@
 """Link this checkout's skills, jpstack skills and jpstack agents into the standard registries.
 
 jp- skills come from <repo>/skills; jpstack skills come from the vendored copy in
-<repo>/jpstack/skills and link unprefixed. Links always point into this checkout,
+<repo>/jpstack/skills and link unprefixed; third-party skills come from the
+unmodified copies in <repo>/vendor/skills and link unprefixed. Links always point into this checkout,
 never into an upstream clone. Retired links that this tool owns are removed: legacy
 unprefixed jp links, jp- links whose source directory is gone, and links into a
 retired pstack install (any path ending in pstack/.../skills/<name>), which jpstack
@@ -56,10 +57,17 @@ def sources(repo: Path):
     for p in stack:
         if p.name.startswith('jp-') or p.name in legacy_names or p.is_symlink():
             raise ValueError(f'jpstack skill name collides with a jp skill: {p.name}')
+    vendor_dir = repo / 'vendor' / 'skills'
+    vendored = sorted(p for p in vendor_dir.iterdir() if p.is_dir() and (p / 'SKILL.md').is_file()) \
+        if vendor_dir.is_dir() else []
+    taken = legacy_names | {p.name for p in stack}
+    for p in vendored:
+        if p.name.startswith('jp-') or p.name in taken or p.is_symlink():
+            raise ValueError(f'vendored skill name collides with a jp or jpstack skill: {p.name}')
     agent_dir = repo / 'jpstack' / 'agents'
     agents = sorted(p for p in agent_dir.iterdir() if p.suffix == '.md' and p.is_file()) \
         if agent_dir.is_dir() else []
-    skill_links = {p.name: p.resolve(strict=True) for p in jp + stack}
+    skill_links = {p.name: p.resolve(strict=True) for p in jp + stack + vendored}
     agent_links = {p.name: p.resolve(strict=True) for p in agents}
     return skills, legacy_names, skill_links, agent_links
 
@@ -75,6 +83,8 @@ def retired(entry: Path, repo: Path, skills: Path, legacy_names, expected) -> bo
         return True
     if target.parent == repo / 'jpstack' / 'skills' or target.parent == repo / 'jpstack' / 'agents':
         return True  # a jpstack skill or agent removed from this checkout
+    if target.parent == repo / 'vendor' / 'skills':
+        return True  # a vendored skill removed from this checkout
     return is_pstack_link(entry)
 
 

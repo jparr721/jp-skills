@@ -1,0 +1,20 @@
+{
+  "skills": {
+    "no-slop-ui": {
+      "repo": "https://github.com/LeoStehlik/no-slop-ui",
+      "ref": "master",
+      "path": ".",
+      "commit": "43676fec8591868b9be3c8341bafb7c9ad70216e",
+      "tree": "078270b25f4fcaf6fcb1e776f67f7ef49ccfeb2e64b4421905e373f079efeefe",
+      "synced_at": "2026-12-12T22:14:23Z"
+    },
+    "simple-english": {
+      "repo": "https://github.com/AminBlg/SimpleEnglish",
+      "ref": "main",
+      "path": "skills/simple-english",
+      "commit": "300432a9e4c473229a7049ab61b8ca2522d9214c",
+      "tree": "19a96bce0362ef345ea585e0e0c9e8fb9a83927072f589879da6477f41dad921",
+      "synced_at": "2026-12-12T22:14:26Z"
+    }
+  }
+}

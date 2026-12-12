@@ -85,6 +85,17 @@ Startup procedures:
 
 [`jpstack/`](jpstack/README.md) is a harness-neutral fork of poteto's [pstack](https://github.com/cursor/plugins/tree/main/pstack) (MIT), vendored as plain files: `/poteto-mode` with 23 playbooks, the `principle-*` skills, `architect`, `arena`, `swarm`, `interrogate`, `why`, `how`, `unslop`, `no-comments`, `technical-writing`, `tdd`, verification-skill generators and more. Skills link unprefixed (`/poteto-mode`, `/why`). `/setup-jpstack` stores model choices in `<home>/jpstack/models.md`. Each upgrade three-way merges upstream pstack changes into the vendored copy and strips Cursor-specific text; nothing links to the upstream clone. `jp-pipeline` plans with superpowers or its party and always executes through poteto-mode's **Plan execution** playbook. See the [synergy map](jpstack/README.md#how-it-fits-with-jp-skills-and-superpowers).
 
+### Vendored skills
+
+Third-party skills live in [`vendor/`](vendor/README.md) as unmodified copies of an upstream directory at a pinned commit. `vendor/registry.json` lists each source, commit and content hash. Upstream changes arrive only through `vendor.py update`, which replaces the whole directory. `vendor.py verify` runs in the tests and fails on any local edit. The skills link unprefixed into every harness registry.
+
+| Skill | Upstream | Use it when |
+|-------|----------|-------------|
+| [`no-slop-ui`](vendor/skills/no-slop-ui/SKILL.md) | [LeoStehlik/no-slop-ui](https://github.com/LeoStehlik/no-slop-ui) | Building or reviewing dashboards, forms and tables, with a banned-pattern list against generic AI-styled UI. |
+| [`simple-english`](vendor/skills/simple-english/SKILL.md) | [AminBlg/SimpleEnglish](https://github.com/AminBlg/SimpleEnglish) | Writing documentation, procedures, error messages and replies in plain English in the spirit of ASD-STE100. |
+
+To add one, run `python3 vendor/scripts/vendor.py add <git-url>`, then `relink.py`.
+
 ### Meta
 
 | Skill | Use it when | Effect |
@@ -93,7 +104,7 @@ Startup procedures:
 
 ## Versioning
 
-`VERSION` at the repo root is the version source of truth (11.0.1). `CHANGELOG.md` records every release; v1.0.0 logs the breaking changes. Consumers pin trust to released versions, not `main`.
+`VERSION` at the repo root is the version source of truth (11.1.0). `CHANGELOG.md` records every release; v1.0.0 logs the breaking changes. Consumers pin trust to released versions, not `main`.
 
 ## Stable home
 
@@ -219,6 +230,11 @@ jp-skills/
     <supporting files>    # Only for heavy reference or reusable tools
   docs/
     superpowers/          # Upstream reference material
+  vendor/
+    registry.json         # Source, pinned commit and content hash per vendored skill
+    scripts/vendor.py     # add, status, update, sync, verify, remove
+    skills/<name>/        # Unmodified upstream copy; never edit by hand
+    licenses/             # Upstream root license when the skill directory has none
 ```
 
 ## Adding A Skill
