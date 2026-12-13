@@ -9,7 +9,7 @@ description: Drive one ticket, bug fix or feature end-to-end in a dedicated work
 ## Overview
 
 You drive **one** unit of work from intake to proven QA, with a supervisor agent watching the whole way.
-The sequence is **INTAKE -> WORKTREE+CREW -> PARTY PLAN -> IMPLEMENT -> PR -> REVIEW -> SIMPLIFY -> MERGE -> QA+DECK**. A factory may defer review and landing to its final cross-queue review; its ticket pipeline still implements, verifies and proves QA.
+The sequence is **INTAKE -> WORKTREE+CREW -> PARTY PLAN -> ARCHITECT GATE (2 design-review rounds) -> IMPLEMENT -> PR -> REVIEW -> SIMPLIFY -> MERGE -> QA+DECK**. A factory may defer review and landing to its final cross-queue review; its ticket pipeline still implements, verifies and proves QA.
 
 ### Work hierarchy
 
@@ -36,25 +36,26 @@ Stall rule: no user-visible progress within ~2 min of activation → emit the in
 1. **Always work in a dedicated worktree.** Every run gets its own git worktree for this task
    and no other. Never implement in the user's primary checkout, never reuse a worktree that
    holds another task's work. Step 1 creates it before any file is touched.
-2. **Honor the shared review budget.** Step 6 runs the full fight on the pushed diff within the inherited per-change cap, at most two for a standalone pipeline. Stop at the first APPROVE; an enclosing factory may defer the review to its cross-queue review.
-3. **Always finish with a simplification pass.** Once the review loop ends, `jp-code-simplifier`
+2. **Honor the shared review budget.** Step 6 runs the full fight on the pushed diff within the inherited per-change cap, at most two for a standalone pipeline. Stop at the first APPROVE; an enclosing factory may defer the review to its cross-queue review. The Step 2b architect gate is design review, not code review: it consumes none of this budget.
+3. **Always run the architect gate before implementing.** Step 2b runs the jpstack `architect` skill plus exactly 2 design-review rounds on the requested feature, on every run, even when Step 2 deliberation was skipped. Step 3 starts only after the gate freezes the slice table. No implement-before-design.
+4. **Always finish with a simplification pass.** Once the review loop ends, `jp-code-simplifier`
    runs over the whole PR diff and its proven-equivalent candidates are applied (Step 7).
    The rounds' shape notes see one round's increment; this pass sees the finished
    change as a whole. It is re-verified against the Step 4b gate in the chosen mode, not re-reviewed -
    that would breach the cap.
-4. **Verify without unnecessary pauses.** Default to the appropriate local verification gate and CI. Honor an explicit `ci-only` or other verification constraint, and record `verify-mode: local | ci-only`. Report checks not run with their reasons; never imply local proof from CI alone.
-5. **Never merge red.** The gate in the chosen mode green on the final commit, CI green, and zero
+5. **Verify without unnecessary pauses.** Default to the appropriate local verification gate and CI. Honor an explicit `ci-only` or other verification constraint, and record `verify-mode: local | ci-only`. Report checks not run with their reasons; never imply local proof from CI alone.
+6. **Never merge red.** The gate in the chosen mode green on the final commit, CI green, and zero
    remaining must-fix items, or no merge. In ci-only mode the merge gate is CI
    green on the exact commit plus APPROVE verdicts; nothing claims local proof that never ran.
-6. **Never bypass repository hooks.** No `--no-verify`, no `HUSKY=0`, no `core.hooksPath`
+7. **Never bypass repository hooks.** No `--no-verify`, no `HUSKY=0`, no `core.hooksPath`
    change, no equivalent. Run the normal commit hook unless the user expressly restricts it; respect any separate ci-only constraint on local tests, typechecks, builds or generators. On hook failure, hold the affected publication and preserve its log,
    HEAD, index and worktree. Route a bounded source repair to the assigned writer, freeze the
    repaired wave, then retry the ordinary hook; escalate only when repair needs new authority
    or cannot proceed. Never suppress the rule, weaken configuration, or treat an authored fix
    as proof that the retry passed.
-7. **No silent scope creep.** Work that grows past the task's scope becomes a follow-up
+8. **No silent scope creep.** Work that grows past the task's scope becomes a follow-up
    ticket, never an inline expansion of this PR.
-8. **One supervisor, sole user contact.** Step 1 arranges a supervisor that maintains a reporting view
+9. **One supervisor, sole user contact.** Step 1 arranges a supervisor that maintains a reporting view
    of slices, waves, verification and QA; coordinator state owns reservations and review rounds.
    Worker agents route questions to the supervisor via the supported host channel; it batches them
    to you. Before resuming a queued commit, merge, push or worker continuation, read the current
@@ -64,11 +65,11 @@ Stall rule: no user-visible progress within ~2 min of activation → emit the in
    commits and remote readback instead of replaying the stale request; an empty diff can mean
    completed publication, not lost work. Reuse the canonical receipt and avoid duplicate queue
    messages, since concurrent managers can otherwise publish or resume the same wave twice.
-9. **Always prove it with real data and a deck.** Step 9 QA runs on every pipeline, pre- or
+10. **Always prove it with real data and a deck.** Step 9 QA runs on every pipeline, pre- or
    post-merge per Step 9, and produces a slide deck of the change. No pipeline is done without
    the QA block and deck path in the final report.
-10. **Commit early and often; preserve the trail.** Per completed slice/wave, per review-round fix batch, per green gate — small logical commits per repo convention (`git log --oneline -10`), message states decision/why. Step 5 organizes leftover uncommitted work only, never rewrites existing commits. Squash-merge at merge time does not excuse a single-commit branch during the run — branch history is the debug trail (`git log`, `git bisect`).
-11. **Stack when the caller passes a stack parent.** `target <branch>` may name a parent branch, not the repo default — open with `--base <target>` when it does. While the parent is open, on caller instruction after it pushes: `git fetch origin <parent> && git rebase origin/<parent>`, force-push the branch only (base stays `<parent>`). After the parent merges (branch deleted): rebase onto the merge line and `gh pr edit --base <merge-target>` — never retarget onto the deleted parent. Single-task direct use stays flat on the repo default.
+11. **Commit early and often; preserve the trail.** Per completed slice/wave, per review-round fix batch, per green gate — small logical commits per repo convention (`git log --oneline -10`), message states decision/why. Step 5 organizes leftover uncommitted work only, never rewrites existing commits. Squash-merge at merge time does not excuse a single-commit branch during the run — branch history is the debug trail (`git log`, `git bisect`).
+12. **Stack when the caller passes a stack parent.** `target <branch>` may name a parent branch, not the repo default — open with `--base <target>` when it does. While the parent is open, on caller instruction after it pushes: `git fetch origin <parent> && git rebase origin/<parent>`, force-push the branch only (base stays `<parent>`). After the parent merges (branch deleted): rebase onto the merge line and `gh pr edit --base <merge-target>` — never retarget onto the deleted parent. Single-task direct use stays flat on the repo default.
 
 ## Arguments
 
@@ -86,8 +87,9 @@ Optional overrides, stated in plain language inside the prompt:
 |----------|--------|
 | "don't merge" / "just open the PR" | Stop the code path after the review loop; Step 9 QA then runs against the worktree/preview instead of post-merge. Report the PR URL plus the QA block and deck. |
 | "target `<branch>`" | Base the PR on `<branch>` instead of the repo default. |
-| "skip planning" | Force PARTY PLAN to be skipped. Use only when the plan is genuinely already written (names behavior, affected areas, acceptance criteria). |
-| "N review rounds" | Select up to two, subject to any stricter inherited per-change cap. Record the cap before review; it cannot be raised by a nested run. |
+| "skip planning" | Force PARTY PLAN to be skipped. Use only when the plan is genuinely already written (names behavior, affected areas, acceptance criteria). Step 2b still runs. |
+| "skip architect gate" | NEVER honored. Step 2b always runs, even on a one-line task. If the prompt asks for it, say so and run it anyway. |
+| "N review rounds" | Select up to two, subject to any stricter inherited per-change cap. Record the cap before review; it cannot be raised by a nested run. Applies to Step 6 code review only, never to the Step 2b design-review rounds. |
 | "verify-mode `<local\|ci-only>`" | Set the Step 4 verification mode. `jp-dark-factory` uses this to propagate one shared answer to every ticket pipeline. |
 | "skip the simplify pass" | Skip Step 7. The per-round shape notes still run. |
 | "use worktree `<path>`" | Reuse an existing worktree instead of creating the default `<home>/worktrees/<repo>/<branch>` one (Step 1b). It must be dedicated to this task and clean. |
@@ -103,6 +105,7 @@ digraph pipeline {
   wt      [label="Step 1b\nWORKTREE\nisolated checkout\n+ work branch" shape=box];
   planq   [label="Detailed plan\nalready exists?" shape=diamond];
   plan    [label="Step 2\nPARTY PLAN\nBMAD deliberation\n+ club -> consensus\nslices + todos" shape=box];
+  arch    [label="Step 2b\nARCHITECT GATE\narchitect skill\n+ 2 design-review rounds" shape=box];
   impl    [label="Step 3\nIMPLEMENT\nfile-disjoint\nparallel agents"];
   verify  [label="Step 4\nVERIFY\nfull local gate:\nall typechecks, all suites\nincl. CI-skipped lanes,\nall builds" shape=box];
   pr      [label="Step 5\nPR\ncommit-and-push"];
@@ -118,8 +121,9 @@ digraph pipeline {
 
   intake -> wt -> planq;
   planq -> plan   [label="no"];
-  planq -> impl   [label="yes"];
-  plan -> impl;
+  planq -> arch   [label="yes"];
+  plan -> arch;
+  arch -> impl;
   impl -> verify -> pr -> review -> clean;
   clean -> review [label="no: fix, push,\nre-review within budget"];
   clean -> open   [label="yes"];
@@ -213,15 +217,30 @@ consensus, then **start implementing without making anyone step through the insa
    slice's agent. The supervisor records the table; it is the contract for Steps 3-9. Round 2 must accept-or-reject each topic-research verdict with a stated reason; the disposition is recorded in the consensus table.
 3. **Cross-review, then auto-proceed.** Each slice agent cross-reviews one other slice's plan
    for file overlap and missing dependencies. Fix overlaps by re-slicing. Then proceed
-   straight to Step 3 - the supervisor logs the consensus summary but nobody waits for approval
+   straight to Step 2b - the supervisor logs the consensus summary but nobody waits for approval
    of the todo list. Questions the party cannot resolve go to the supervisor, which batches them
    to you.
 4. **Sources:** [Party Mode](https://docs.bmad-method.org/explanation/party-mode/),
    [Run Multi-Agent Discussions](https://docs.bmad-method.org/customize/run-multi-agent-discussions/).
 
+## Step 2b - ARCHITECT GATE (mandatory)
+
+Always runs, even when Step 2 deliberation was skipped. Step 3 starts only after this gate freezes the design. These are design-review rounds, never Step 6 code-review rounds: they consume none of the shared per-change review budget.
+
+1. **Architect produces v1.** The reserved architect runs the jpstack `architect` skill against the Step 2 slice table (or the already-specified plan when Step 2 was skipped): data shapes, types/signatures, module boundaries, two shapes plus the pick, per-slice contracts, exact file sets, caller changes, superseded exports to remove. Write the design to the worktree and record its path.
+2. **Design-review round 1.** A fresh reviewer (never the architect) attacks v1: state ownership, one-way-to-do-it violations, caller knowledge load, missing dependencies, file overlap, false premises. Verdict `APPROVE | NEEDS-REVISION` plus a must-fix list. The architect revises to v2.
+3. **Design-review round 2.** A fresh reviewer (a different session from round 1 where capacity allows) reviews v2 against the same bar. Verdict `APPROVE | NEEDS-REVISION`. The architect revises to final. After exactly 2 rounds the design freezes: log `APPROVE`, `APPROVE-dissent`, or `EXHAUSTED` with open items carried as explicit implementation constraints, never silent scope growth.
+4. **Freeze.** The supervisor records the approved contracts and file sets as the amended slice table. Step 3 implements exactly that; any deviation discovered during implementation needs architect sign-off via the supervisor.
+
+Log the gate to the supervisor ledger:
+
+```
+architect: design=<worktree-relative path> r1=<verdict, must-fix n> r2=<verdict, must-fix n> result=<APPROVE | APPROVE-dissent | EXHAUSTED> open=<constraints or none>
+```
+
 ## Step 3 - IMPLEMENT
 
-**Executor: poteto-mode Plan execution.** Read jpstack's `poteto-mode` skill (`<repo>/jpstack/skills/poteto-mode/SKILL.md`, including its Principles index) and run `playbooks/plan-execution.md` with the Step 2 slice table or the already-specified plan as the plan. Delegates are `poteto-agent` subagents. The playbook's per-task review, real-surface check, per-task commit and plan-deviation notes all apply. Its hand-back returns here with no PR. The pipeline rules below override the playbook wherever they are stricter: the worktree path, supervisor-only questions via `hub`, disjoint-write waves, the formatter freeze and per-wave commits. A slice that needs a shape not in the plan goes through jpstack `architect` before its delegate starts.
+**Executor: poteto-mode Plan execution.** Read jpstack's `poteto-mode` skill (`<repo>/jpstack/skills/poteto-mode/SKILL.md`, including its Principles index) and run `playbooks/plan-execution.md` with the Step 2b frozen slice table as the plan. Delegates are `poteto-agent` subagents. The playbook's per-task review, real-surface check, per-task commit and plan-deviation notes all apply. Its hand-back returns here with no PR. The pipeline rules below override the playbook wherever they are stricter: the worktree path, supervisor-only questions via `hub`, disjoint-write waves, the formatter freeze and per-wave commits. A shape gap discovered during implementation goes back through jpstack `architect` via the supervisor before its delegate starts; the frozen table is amended, not bypassed.
 
 Parallelize as much as the file graph allows, and not one step further.
 
@@ -392,7 +411,7 @@ Confirm the PR exists and capture its number:
 
 ## Step 6 - REVIEW LOOP
 
-Each round reviews the pushed diff; fixes are verified and pushed before any next round. Reserve and settle each round in the shared coordinator against the change and reviewed head. When the enclosing factory defers review, record `PENDING_FINAL`, skip Steps 6–8, run Step 9 against the preview, and hand the PR and coordinator context to the factory; never merge or claim review approval.
+Each round reviews the pushed diff; fixes are verified and pushed before any next round. Reserve and settle each round in the shared coordinator against the change and reviewed head. The Step 2b design-review rounds are separate: they ran before implementation and consumed none of this budget. When the enclosing factory defers review, record `PENDING_FINAL`, skip Steps 6–8, run Step 9 against the preview, and hand the PR and coordinator context to the factory; never merge or claim review approval.
 
 For each round:
 
@@ -617,6 +636,7 @@ worktree:  <path> (<removed | kept: reason>)
 status:    <DONE | BLOCKED | NEEDS_DECISION | IN_PROGRESS>
 pr:        <url> (<merged | open>)
 head:      <exact PR SHA for the reported checks, or none + reason>
+architect: <design path> r1=<verdict, must-fix n> r2=<verdict, must-fix n> result=<APPROVE | APPROVE-dissent | EXHAUSTED> open=<constraints or none>
 rounds:    <consumed>/<inherited cap> (must-fix fixed=<a>, dissent=<b>, still open=<c>, last verdict=<APPROVE | FIX-THEN-SHIP | BLOCK | PENDING_FINAL>)
 simplify:  applied=<x> dropped=<y> (<or: skipped - reason>)
 unreviewed: <what was pushed after the last review round: post-last-review fixes, simplify edits, or none>
@@ -640,7 +660,9 @@ risk:      <=2 lines of residual risk, or none
 - **Skipping the party because the task "looks small."** A one-line bug report is not a
   plan. Small tasks are where unexamined assumptions cost the most. The party always runs.
 - **Skipping deliberation for a ticket that is already a spec.** The gate cuts both ways; a well-specified
-  ticket goes straight to implementation - state the call and reason.
+  ticket goes straight to Step 2b - state the call and reason. Step 2b itself is never skipped.
+- **Starting Step 3 before the architect gate freezes.** Implementation without the frozen slice table relitigates the design per slice. The gate always runs first.
+- **Charging design-review rounds against the code-review budget.** Step 2b rounds are design review and consume none of the Step 6 cap. Never short the post-implementation fight because the design took two rounds.
 - **Running round 2 against the round-1 diff.** Push first. An unpushed fix is an unreviewed fix.
 - **Repeating an APPROVE or exceeding the inherited cap.** Stop at the first APPROVE; report unreviewed final fixes instead of inventing another round.
 - **Smuggling extra rounds in under another name.** The Step 7 confirming round, the post-rebase

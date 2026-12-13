@@ -2,6 +2,11 @@
 
 `VERSION` at the repo root is the version source of truth. The installed copy lives in `<canonical-home>/config.json` (`installed_version`); canonical home is `$JP_SKILLS_HOME`, else `$XDG_CONFIG_HOME/jp-skills`, else `~/.config/jp-skills`.
 
+## [11.2.0] - 2026-12-13
+
+- `jp-pipeline`: every run now passes a mandatory Step 2b architect gate before implementing. The reserved architect runs the jpstack `architect` skill against the slice table, then exactly 2 design-review rounds revise it to a frozen design. `skip architect gate` is never honored, and `skip planning` no longer skips design. The 2 design-review rounds are distinct from the Step 6 code-review budget (max two), which is unchanged.
+- `README.md`: pipeline row and review-budget note updated to match.
+
 ## [11.1.0] - 2026-12-12
 
 - Add `vendor/`: a registry of third-party skills, kept as unmodified copies of an upstream directory at a pinned commit. `vendor/scripts/vendor.py` adds a skill from a git URL (it finds `SKILL.md`), reports upstream changes, updates pins by replacing the whole directory, restores local edits and verifies each copy against its content hash. A test runs `verify`, so CI fails on a hand edit. When the skill directory has no license, the upstream root license is kept in `vendor/licenses/`.
