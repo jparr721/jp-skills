@@ -53,7 +53,7 @@ Read only the active workspace's transcripts. Never glob across workspaces; that
 
 ## Models
 
-Skills name models by slug, such as `claude-opus-5-5-xhigh-fast`. The last token before an optional `-fast` is the effort.
+Skills name models by slug. The last token before an optional `-fast` is the effort.
 
 | Slug or value | Claude Code `Agent` call |
 | --- | --- |
