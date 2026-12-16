@@ -65,6 +65,7 @@ Startup procedures:
 | Skill | Use it when | Effect |
 |-------|-------------|--------|
 | [`jp-server-maintenance`](skills/jp-server-maintenance/SKILL.md) | Maintenance on a named remote server — updates, reboots, disk/service/log checks. Resolves the server to a stable on-disk record under the canonical home, asks once for connection instructions when missing. Stores connection facts and operations in a timestamped ledger in a private GitHub repository (default `jp-skills-storage`); reconciles, commits and pushes through the shared post-run hook. | Mutates remote host |
+| [`jp-build-queue`](skills/jp-build-queue/SKILL.md) | Several agents build on one machine and overload it. `host-build COMMAND` makes builds take turns, one for each project or one for the whole machine, and you can switch at any time. Optional hooks stop agents that build outside the queue. | Installs a command, and hooks if you choose enforcement |
 | [`jp-html-ui`](skills/jp-html-ui/SKILL.md) | The user wants a page, dashboard, mockup or button panel in the browser instead of chat text. The agent writes raw HTML, a local Python server shows the newest screen behind a URL key, and clicks and form posts go to `events.jsonl` for the agent to read on the next turn. Replaces upstream pstack `make-bot-ui`. | Runs a local server, localhost by default |
 
 ### Design & hardening
@@ -137,6 +138,7 @@ Most skills are self-contained. External/runtime requirements:
 | `jp-dark-factory` | Linear MCP, `gh`, and a worktree or VM pool. |
 | `jp-server-maintenance` / configured storage cleanup | Python 3.10+, git and authenticated `gh`; a user-selected private storage repository. |
 | `jp-dark-factory` (optional panes) | A terminal registered in `jp-workers`; otherwise uses in-process fan-out. |
+| `jp-build-queue` | macOS or Linux, git, and Python 3.9 or newer as `python3`. |
 | `jp-workers` | Python 3.11 or newer as `python3`. |
 | `jp-project` | `jp-workers` and a terminal registered in it. |
 | Startup | Bun, Python 3.11 or newer as `python3`, and a terminal registered in `jp-workers`. See the [Startup instructions](extensions/startup/README.md). |
