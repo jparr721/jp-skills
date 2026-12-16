@@ -2,6 +2,11 @@
 
 `VERSION` at the repo root is the version source of truth. The installed copy lives in `<canonical-home>/config.json` (`installed_version`); canonical home is `$JP_SKILLS_HOME`, else `$XDG_CONFIG_HOME/jp-skills`, else `~/.config/jp-skills`.
 
+## [11.3.0] - 2026-12-15
+
+- Add `jp-build-queue`: `host-build COMMAND` makes heavy builds take turns. `project` mode runs one build for each git repository, with its worktrees and submodules. `global` mode runs one build on the whole machine. `host-build --mode` switches at any time, and builds that already wait follow the new mode. First use asks the user whether to always enforce the queue. Enforcement installs a hook for Claude Code, Codex and omp that stops a heavy build outside the queue, also in a shell script or a subagent.
+- `jp-upgrading-jp-skills` refreshes the build queue hooks on each upgrade, with the saved choices.
+
 ## [11.2.0] - 2026-12-13
 
 - `jp-pipeline`: every run now passes a mandatory Step 2b architect gate before implementing. The reserved architect runs the jpstack `architect` skill against the slice table, then exactly 2 design-review rounds revise it to a frozen design. `skip architect gate` is never honored, and `skip planning` no longer skips design. The 2 design-review rounds are distinct from the Step 6 code-review budget (max two), which is unchanged.
