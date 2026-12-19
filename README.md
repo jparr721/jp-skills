@@ -105,7 +105,7 @@ To add one, run `python3 vendor/scripts/vendor.py add <git-url>`, then `relink.p
 
 ## Versioning
 
-`VERSION` at the repo root is the version source of truth (11.1.0). `CHANGELOG.md` records every release; v1.0.0 logs the breaking changes. Consumers pin trust to released versions, not `main`.
+`VERSION` at the repo root is the version source of truth (11.4.0). `CHANGELOG.md` records every release; v1.0.0 logs the breaking changes. Consumers pin trust to released versions, not `main`.
 
 ## Stable home
 

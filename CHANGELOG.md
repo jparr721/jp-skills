@@ -2,6 +2,17 @@
 
 `VERSION` at the repo root is the version source of truth. The installed copy lives in `<canonical-home>/config.json` (`installed_version`); canonical home is `$JP_SKILLS_HOME`, else `$XDG_CONFIG_HOME/jp-skills`, else `~/.config/jp-skills`.
 
+## [11.4.0] - 2026-12-19
+
+No stand-ins. These rules come from a migration that landed null and constant stand-ins where it removed contract fields. The values type-checked, and the rewritten tests passed.
+
+- `principle-migrate-callers-then-delete-legacy-apis`: migrating a caller keeps what it shows, decides or writes. Before a field leaves a contract, every reader gets the fact from the new API, or its feature is deleted and named to the operator. A null, 0, empty list, placeholder or constant written so a caller compiles is a silent feature removal. A test whose expected value turns null or constant is never retitled or re-snapshotted to match.
+- `architect`: a shape that replaces a contract lists every old field, its readers and what they show. Each field is kept, given a new source, or named to the operator as a removal before the build.
+- poteto-mode `plan-execution`: read a report's Not done, Deviations and later lists before its diff. A stand-in in a shipping path fails the task. A review finding is a red check, and a review loop that reaches its round limit with findings open fails the task. Every deferral is closed before hand-back.
+- poteto-mode `SKILL.md`: pressure changes pace, never the bar. Dropping a review round, check or verdict is named and asked first.
+- poteto-mode `worker.md`: a stand-in for a value the worker cannot get is not a choice it can undo. The item stays under Not done with the source it needs.
+- poteto-mode `shipping`: a repository with its own landing skill is its own forge. A revision that adds commits after the verdict, or a trunk merge that resolves conflicts, needs a fresh verdict. Green checks and a skim of the diff are not a verdict.
+
 ## [11.3.0] - 2026-12-15
 
 - Add `jp-build-queue`: `host-build COMMAND` makes heavy builds take turns. `project` mode runs one build for each git repository, with its worktrees and submodules. `global` mode runs one build on the whole machine. `host-build --mode` switches at any time, and builds that already wait follow the new mode. First use asks the user whether to always enforce the queue. Enforcement installs a hook for Claude Code, Codex and omp that stops a heavy build outside the queue, also in a shell script or a subagent.
