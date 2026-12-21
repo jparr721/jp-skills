@@ -8,27 +8,29 @@ description: Drive one ticket, bug fix or feature end-to-end in a dedicated work
 
 ## Overview
 
-You drive **one** unit of work from intake to proven QA, with a supervisor agent watching the whole way.
+You drive **one** unit of work from intake to proven QA, with one supervisor throughout.
 The sequence is **INTAKE -> WORKTREE+CREW -> PARTY PLAN -> ARCHITECT GATE (2 design-review rounds) -> IMPLEMENT -> PR -> REVIEW -> SIMPLIFY -> MERGE -> QA+DECK**. A factory may defer review and landing to its final cross-queue review; its ticket pipeline still implements, verifies and proves QA.
 
 ### Work hierarchy
 
 Before dispatch, read the shared authority at the installed `jp-pipeline` skill's `references/workflow-policy.md`, or `$JP_SKILLS_REPO/skills/jp-pipeline/references/workflow-policy.md`. Apply its scope, crew and inherited per-change review budget throughout this run.
 
-For a task spanning Git repositories, automatically coordinate a separate bounded pipeline per repository using the policy's cross-repository procedure; do not ask the user to choose a split. Start or inherit the bounded scope by the policy's host procedure before dispatch. A standalone run freezes its one item with `bounded_begin`; a nested run keeps the parent's scope and uses `bounded_nest`. Route assignments, review and completion through that host, and recover missing capabilities through the same owner. Continue independent work; hold only actions that require the unavailable capability instead of starting a separate ledger.
+Stay in the current harness. Use its native agents, messages and task results. The initiating agent can supervise. Never launch OMP or another harness to supply missing tools. Treat role names, reservations and review steps below as responsibilities the native supervisor handles with the available tools. If the run already belongs to a coordinator, keep its authority and use its required operations.
+
+For a task spanning Git repositories, coordinate one pipeline per repository under the same supervisor using the policy's cross-repository procedure. Freeze the task, target and review budget before dispatch. Nested runs retain the parent scope and budget.
 
 **Manager-led Startup mode:** When the installed runtime actually supports and invokes the version 9 manager-led path, its Startup manager is the central scheduler and user contact. The run owns its implementation, independent review, verification, QA and requested landing. Use temporary helpers only when useful; do not create another permanent supervisor, architect, developer or QA hierarchy. Produce a grounded plan sized to the work instead of mandating the persona party below. In this mode these instructions override standalone crew and party counts, but not review, verification, QA, inherited budgets or requested landing. This mode is not proof that the installed runtime already supports it; follow its documented tool contract and preserve in-flight legacy work.
 
 **Parallel burn-down:** The supervisor continuously finds independent ready work and schedules it concurrently within available capacity, including across repositories. Re-scan on every completion or stall; a blocked lane does not hold unrelated work. Preserve actual dependencies, single-writer ownership, inherited budgets and uncertain-effect fencing.
 
 For a standalone pipeline, the Step 1 supervisor owns the run and is the sole user contact:
-workers route questions to it via `hub`; it batches questions and returns the final report.
+workers route questions to it through native messages; it batches questions and returns the final report.
 
 Step 2 uses BMAD party deliberation when a detailed plan is absent; Step 3 uses per-slice plans with cross-review and auto-proceeds.
 
 **Planner and executor split.** Planning comes from a written plan (best: `superpowers:brainstorming` -> `superpowers:writing-plans`) or from the Step 2 party. Execution is always jpstack's poteto-mode **Plan execution** playbook (Step 3). The plan says what to build and the executor builds it with poteto-mode rigor. Neither one redoes the other's job.
 
-**Activation.** When this skill activates, open with exactly this line as a header, in the same turn as the first Step 1 action (git state + worktree + supervisor spawn) — never end a turn on the line alone: `Oh yeah, it's piping time! 🚀🔧🎉🤖💥`
+**Activation.** When this skill activates, open with exactly this line as a header, in the same turn as the first Step 1 action (git state + worktree + supervisor assignment) — never end a turn on the line alone: `Oh yeah, it's piping time! 🚀🔧🎉🤖💥`
 Stall rule: no user-visible progress within ~2 min of activation → emit the intake block and continue without waiting.
 
 **Non-negotiable constraints:**
@@ -240,7 +242,7 @@ architect: design=<worktree-relative path> r1=<verdict, must-fix n> r2=<verdict,
 
 ## Step 3 - IMPLEMENT
 
-**Executor: poteto-mode Plan execution.** Read jpstack's `poteto-mode` skill (`<repo>/jpstack/skills/poteto-mode/SKILL.md`, including its Principles index) and run `playbooks/plan-execution.md` with the Step 2b frozen slice table as the plan. Delegates are `poteto-agent` subagents. The playbook's per-task review, real-surface check, per-task commit and plan-deviation notes all apply. Its hand-back returns here with no PR. The pipeline rules below override the playbook wherever they are stricter: the worktree path, supervisor-only questions via `hub`, disjoint-write waves, the formatter freeze and per-wave commits. A shape gap discovered during implementation goes back through jpstack `architect` via the supervisor before its delegate starts; the frozen table is amended, not bypassed.
+**Executor: poteto-mode Plan execution.** Read jpstack's `poteto-mode` skill (`<repo>/jpstack/skills/poteto-mode/SKILL.md`, including its Principles index) and run `playbooks/plan-execution.md` with the Step 2b frozen slice table as the plan. Give native workers the plan execution instructions. The playbook's per-task review, real-surface check, per-task commit and plan-deviation notes all apply. Its hand-back returns here with no PR. The pipeline rules below override the playbook wherever they are stricter: the worktree path, supervisor-only questions through native messages, disjoint-write waves, the formatter freeze and per-wave commits. A shape gap discovered during implementation goes back through jpstack `architect` via the supervisor before its delegate starts; the frozen table is amended, not bypassed.
 
 Parallelize as much as the file graph allows, and not one step further.
 
@@ -253,7 +255,7 @@ Parallelize as much as the file graph allows, and not one step further.
    Every sub-agent prompt states: that worktree's absolute path (work there - an agent that
    defaults to the original checkout splits the diff across two trees), the supervisor's agent
    id with an instruction to send ALL questions, blockers, and scope doubts to the supervisor
-   via `hub` and never message you directly, plus the slice's behavior, its exact file set, the
+   through native messages and never message you directly, plus the slice's behavior, its exact file set, the
    repo conventions that apply, and an explicit instruction to write **only** those files.
    Send the whole wave in a single message so the agents actually run concurrently.
    `superpowers:dispatching-parallel-agents` covers the mechanics. The supervisor tracks each
@@ -440,7 +442,7 @@ no-finding result, and a duplicate or incomplete batch does not count as the rou
    - **Followups** - anything that reveals work beyond this task becomes a follow-up ticket.
      Record the id. Do not grow the PR.
 3. **Fix** the accepted findings. Parallelize the fixes under the same file-disjoint rule
-   from Step 3. Fix agents route questions to the supervisor via `hub`, never to you.
+   from Step 3. Fix agents route questions to the supervisor through native messages, never to you.
 4. **Re-verify** (Step 4b in the chosen mode - in local mode at minimum full typecheck, the
    complete test suite, and the builds for what the round touched; in ci-only mode push plus CI
    green), commit the round's green fixes first (constraint 10: small logical commits, message states decision/why — never squash the run into one commit), and **push**.
@@ -465,7 +467,7 @@ Skip only if the user said "skip the simplify pass".
    (the entire PR diff, not the last round's changes), and the recorded `verify-mode` as its
    gate. It derives the bar from the repo's conventions, proves each candidate equivalent,
    applies file-disjoint, and reverts any candidate that turns the gate red. Its agents route
-   questions to the supervisor via `hub`, never to you.
+   questions to the supervisor through native messages, never to you.
 2. **Dropped candidates that are real work** - behavior changes, files outside the PR, refactors -
    become follow-up tickets; record the ids. This pass is polish inside the existing scope; it is
    not a second implementation phase.
@@ -608,7 +610,7 @@ executes it.
    git worktree prune` from outside the worktree. "Don't merge" always keeps the worktree.
    Keep the tree while a worker still owns it; report a retained tree explicitly. After the
    qualified merge and QA/deck delivery are independently verified, remove only this task's
-   scheduled watcher and read back its absence. Request the native supervisor's final report
+   scheduled watcher and read back its absence. If a separate supervisor was started, request its final report
    and clean exit separately; stopping a watcher does not prove the runner or workers exited.
 
 ```
@@ -696,7 +698,7 @@ risk:      <=2 lines of residual risk, or none
 - **Convening the party without the Anti-Consensus Club.** Without Wildcard/Level/Killjoy/Splinter the party converges on the first plausible plan. The club is the point.
 - **Letting the party vote.** The party is not a voting body. It raises objections; the orchestrator decides and auto-proceeds to implement.
 - **Making anyone step through the party's todo list.** The supervisor logs the consensus summary and work starts. Walkthroughs defeat the variant.
-- **Letting workers message you directly.** Every worker prompt names the supervisor and routes questions via `hub`. You only ever hear batched supervisor questions, stop-and-reports, and the final report.
+- **Letting workers message you directly.** Every worker prompt names the supervisor and routes questions through native messages. You only ever hear batched supervisor questions, stop-and-reports, and the final report.
 - **Skipping QA or accepting gate-green as proof.** Step 9 always runs with real data against the changed path. Suite output is the floor; the recorded proof is the bar.
 - **Faking the authenticated QA path.** If QA needs a session token you do not have, the supervisor asks for it and QA waits. Never mock what should be a logged-in pass, never bake the token into files, never print it.
 - **Cleaning up the worktree before the deck is delivered.** Step 8 never removes it; Step 9 keeps it until the deck is copied out (always on "don't merge"). A deck that only exists inside a removed worktree was never delivered.
