@@ -2,6 +2,10 @@
 
 `VERSION` at the repo root is the version source of truth. The installed copy lives in `<canonical-home>/config.json` (`installed_version`); canonical home is `$JP_SKILLS_HOME`, else `$XDG_CONFIG_HOME/jp-skills`, else `~/.config/jp-skills`.
 
+## [11.4.1] - 2026-12-21
+
+- `jp-pipeline` now coordinates work in the harness where you started it. Missing tools no longer trigger a separate OMP or Claude Code session. Runs that already have a coordinator keep their assignments and review history.
+
 ## [11.4.0] - 2026-12-19
 
 No stand-ins. These rules come from a migration that landed null and constant stand-ins where it removed contract fields. The values type-checked, and the rewritten tests passed.
